@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds the release binary and packs it into a .deb under target/deb.
+# Builds the release binary and packs it into a .deb next to this script.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 
@@ -14,7 +14,7 @@ maintainer="$(git config user.name || echo unknown) <$(git config user.email || 
 
 out=target/deb
 root=$out/root
-deb=$out/${package}_${version}_${arch}.deb
+deb=${package}_${version}_${arch}.deb
 rm -rf "$out"
 mkdir -p "$out/debian"
 
