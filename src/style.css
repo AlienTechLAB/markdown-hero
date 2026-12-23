@@ -1,0 +1,44 @@
+:root {
+  color-scheme: light dark;
+  --fg: #1f2328; --muted: #59636e; --bg: #ffffff;
+  --code: #f3f4f6; --line: #d1d9e0; --link: #0a5fc4;
+}
+@media screen and (prefers-color-scheme: dark) {
+  :root {
+    --fg: #e6e6e6; --muted: #a0a7b0; --bg: #1e1e1e;
+    --code: #2b2b2b; --line: #444444; --link: #78aeed;
+  }
+}
+body {
+  max-width: 48rem; margin: 0 auto; padding: 2rem;
+  color: var(--fg); background: var(--bg);
+  font: 16px/1.6 system-ui, sans-serif; overflow-wrap: break-word;
+}
+h1, h2, h3, h4, h5, h6 { line-height: 1.25; margin: 1.5em 0 .6em; }
+h1, h2 { padding-bottom: .3em; border-bottom: 1px solid var(--line); }
+body > :first-child { margin-top: 0; }
+a { color: var(--link); }
+img { max-width: 100%; }
+code, pre { font-family: monospace; font-size: .9em; background: var(--code); border-radius: 5px; }
+code { padding: .15em .35em; }
+pre { padding: 1em; overflow-x: auto; line-height: 1.45; }
+pre code { padding: 0; font-size: 1em; background: none; }
+blockquote { margin: 1em 0; padding: 0 1em; color: var(--muted); border-left: 4px solid var(--line); }
+table { border-collapse: collapse; }
+th, td { padding: .4em .8em; border: 1px solid var(--line); }
+th { background: var(--code); }
+hr { border: 0; border-top: 1px solid var(--line); margin: 2em 0; }
+li:has(> input[type=checkbox]) { list-style: none; margin-left: -1.4em; }
+.markdown-alert { margin: 1em 0; padding: .1em 1em; border-left: 4px solid var(--link); }
+.markdown-alert-title { font-weight: bold; color: var(--link); }
+.message { margin-top: 30vh; text-align: center; color: var(--muted); }
+.message h1 { border: 0; }
+
+@media print {
+  :root { color-scheme: light; }
+  body { max-width: none; padding: 0; font-size: 11pt; }
+  /* There is no scrolling on paper, so long code lines have to wrap. */
+  pre { white-space: pre-wrap; border: 1px solid var(--line); }
+  h1, h2, h3, h4, h5, h6 { break-after: avoid; }
+  tr, img { break-inside: avoid; }
+}

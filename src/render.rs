@@ -1,0 +1,75 @@
+//! Turns Markdown into a complete HTML page.
+
+use comrak::{Options, markdown_to_html};
+
+const CSS: &str = include_str!("style.css");
+
+/// Renders GitHub-flavoured Markdown as a page.
+///
+/// Raw HTML is kept because many READMEs rely on it. The page's content
+/// security policy, plus JavaScript being off in the web view, keeps it inert.
+pub fn document(markdown: &str) -> String {
+    let mut options = Options::default();
+    options.extension.table = true;
+    options.extension.strikethrough = true;
+    options.extension.autolink = true;
+    options.extension.tasklist = true;
+    options.extension.footnotes = true;
+    options.extension.alerts = true;
+    options.extension.header_id_prefix = Some(String::new());
+    options.extension.front_matter_delimiter = Some("---".into());
+    options.render.r#unsafe = true;
+    page(&markdown_to_html(markdown, &options))
+}
+
+/// A page holding just a centred heading and a line of text.
+pub fn message(heading: &str, text: &str) -> String {
+    page(&format!(
+        "<div class=\"message\"><h1>{}</h1><p>{}</p></div>",
+        escape(heading),
+        escape(text)
+    ))
+}
+
+fn page(body: &str) -> String {
+    format!(
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\">\
+         <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; \
+         img-src file: data: http: https:; style-src 'unsafe-inline'\">\
+         <style>{CSS}</style></head><body>{body}</body></html>"
+    )
+}
+
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_github_extensions() {
+        let html = document("| a |\n|---|\n| b |\n\n- [x] done\n\n~~old~~");
+        assert!(html.contains("<table>"));
+        assert!(html.contains("type=\"checkbox\""));
+        assert!(html.contains("<del>old</del>"));
+    }
+
+    #[test]
+    fn headings_can_be_linked_to() {
+        assert!(document("## Getting Started").contains("id=\"getting-started\""));
+    }
+
+    #[test]
+    fn front_matter_is_hidden() {
+        assert!(!document("---\ntitle: secret\n---\n\n# Hi").contains("secret"));
+    }
+
+    #[test]
+    fn messages_are_escaped() {
+        assert!(message("x", "<b>").contains("&lt;b&gt;"));
+    }
+}
