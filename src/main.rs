@@ -205,7 +205,7 @@ impl Viewer {
 
         let window = gtk::ApplicationWindow::new(app);
         window.set_default_size(1080, 1000);
-        window.set_icon_name(Some("text-x-generic"));
+        window.set_icon_name(Some(icon_name()));
         window.set_titlebar(Some(&header));
         window.add(&paned);
 
@@ -776,7 +776,7 @@ impl Viewer {
         let dialog = gtk::AboutDialog::new();
         dialog.set_transient_for(Some(&self.window));
         dialog.set_modal(true);
-        dialog.set_logo_icon_name(Some("text-x-generic"));
+        dialog.set_logo_icon_name(Some(icon_name()));
         dialog.set_program_name(APP_NAME);
         dialog.set_version(Some(env!("CARGO_PKG_VERSION")));
         dialog.set_comments(Some(&format!(
@@ -796,6 +796,14 @@ impl Viewer {
 /// The state of an on/off action.
 fn is_on(action: &gio::SimpleAction) -> bool {
     action.state().and_then(|s| s.get()).unwrap_or(false)
+}
+
+/// The app's own icon, which is only there once the app is installed.
+fn icon_name() -> &'static str {
+    match gtk::IconTheme::default() {
+        Some(theme) if theme.has_icon(APP_ID) => APP_ID,
+        _ => "text-x-generic",
+    }
 }
 
 /// The build time in the user's time zone.
