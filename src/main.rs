@@ -1,5 +1,6 @@
 mod editor;
 mod files;
+mod highlight;
 mod pages;
 mod pdf;
 mod render;
@@ -21,6 +22,8 @@ const APP_ID: &str = "local.MarkdownViewer";
 const APP_NAME: &str = "Markdown Viewer";
 /// The sizes offered in the zoom list, in percent.
 const ZOOM_LEVELS: [i32; 9] = [50, 75, 100, 125, 150, 200, 300, 400, 500];
+/// The largest text file to open, in bytes. Laying out more takes too long.
+const MAX_TEXT_SIZE: usize = 5_000_000;
 const SIDEBAR_WIDTH: i32 = 220;
 // Tabs in the side panel.
 const FILES_TAB: u32 = 0;
@@ -282,7 +285,7 @@ impl Viewer {
         viewer.web.load_html(
             &render::message(
                 "No document open",
-                "Press Open to choose a Markdown file or a folder.",
+                "Press Open to choose a file or a folder.",
             ),
             "about:blank",
         );
@@ -353,11 +356,20 @@ impl Viewer {
         dialog.set_default_response(gtk::ResponseType::Accept);
 
         let supported = gtk::FileFilter::new();
-        supported.set_name(Some("Markdown files and images"));
+        supported.set_name(Some("Text files and images"));
         let images = files::IMAGES.iter().map(|(extension, _)| *extension);
         for extension in files::MARKDOWN.into_iter().chain(images) {
             supported.add_pattern(&format!("*.{extension}"));
             supported.add_pattern(&format!("*.{}", extension.to_uppercase()));
+        }
+        // This includes the many kinds of text, such as scripts.
+        for media_type in [
+            "text/plain",
+            "text/*",
+            "application/json",
+            "application/xml",
+        ] {
+            supported.add_mime_type(media_type);
         }
         dialog.add_filter(supported);
         let all = gtk::FileFilter::new();
@@ -448,6 +460,19 @@ impl Viewer {
                 return false;
             }
         };
+        if files::image_type(path).is_none() {
+            let problem = if bytes.contains(&0) {
+                Some("it is not a text file")
+            } else if bytes.len() > MAX_TEXT_SIZE {
+                Some("it is larger than 5 MB")
+            } else {
+                None
+            };
+            if let Some(problem) = problem {
+                self.show_error(&format!("Could not open {}: {problem}.", path.display()));
+                return false;
+            }
+        }
         // Images are only shown, even if they are text like SVG.
         let decoded = match files::image_type(path) {
             Some(_) => None,
@@ -466,7 +491,7 @@ impl Viewer {
         }
         self.on_disk.replace(bytes);
         self.line_ending.set(line_ending);
-        self.editor.load(&text);
+        self.editor.load(&text, path);
         self.stale.set(true);
 
         let folder = path.parent().unwrap_or(Path::new(""));
@@ -598,10 +623,20 @@ impl Viewer {
         };
         let html = if let Some(media_type) = files::image_type(path) {
             render::image(&self.on_disk.borrow(), media_type)
-        } else if self.edit.is_enabled() {
-            render::document(&self.editor.text())
         } else {
-            render::document(&String::from_utf8_lossy(&self.on_disk.borrow()))
+            let text = if self.edit.is_enabled() {
+                self.editor.text()
+            } else {
+                String::from_utf8_lossy(&self.on_disk.borrow()).into_owned()
+            };
+            if files::is_markdown(path) {
+                render::document(&text)
+            } else {
+                render::source(
+                    &highlight::html(&text, path, false),
+                    &highlight::html(&text, path, true),
+                )
+            }
         };
         self.web.load_html(&html, &gio::File::for_path(path).uri());
     }
@@ -1002,18 +1037,32 @@ mod tests {
         let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='300' height='200'>\
                    <circle cx='150' cy='100' r='90' fill='teal'/></svg>";
         std::fs::write(tree.join("pic.svg"), svg).unwrap();
+        std::fs::write(tree.join("data.bin"), b"a\0b").unwrap();
+        let script = "#!/bin/bash\n# Hi <there>\nif true; then\n\techo \"done & dusted\"\nfi\n";
+        std::fs::write(tree.join("run"), script).unwrap();
+        let executable = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(tree.join("run"), executable).unwrap();
         viewer.open_any(&tree);
         settle();
         assert!(viewer.sidebar.is_visible());
         assert_eq!(viewer.sidebar.current_page(), Some(FILES_TAB));
-        let names = ["empty", "Sub", "A.MD", "b.md", "[notes.txt]", "pic.svg"];
+        let names = [
+            "empty",
+            "Sub",
+            "A.MD",
+            "b.md",
+            "[data.bin]",
+            "notes.txt",
+            "pic.svg",
+            "run",
+        ];
         assert_eq!(viewer.files.rows(), names);
         let opened = || viewer.path.borrow().clone().unwrap();
         viewer.files.click(&tree.join("b.md"));
         settle();
         assert_eq!(opened(), tree.join("b.md"));
         // Other files do nothing, and folders expand and collapse.
-        viewer.files.click(&tree.join("notes.txt"));
+        viewer.files.click(&tree.join("data.bin"));
         assert_eq!(opened(), tree.join("b.md"));
         assert_eq!(viewer.files.selected(), Some(tree.join("b.md")));
         viewer.files.click(&tree.join("empty"));
@@ -1042,8 +1091,10 @@ mod tests {
                 "    c.md",
                 "  new.md",
                 "b.md",
-                "[notes.txt]",
-                "pic.svg"
+                "[data.bin]",
+                "notes.txt",
+                "pic.svg",
+                "run"
             ]
         );
         assert_eq!(viewer.files.selected(), Some(opened()));
@@ -1067,6 +1118,39 @@ mod tests {
         assert_eq!(viewer.pages.state().0, 1);
         assert!(!viewer.pages.is_blank(0));
         screenshot(&viewer, "image");
+
+        // Text files have colours, here recognised by the script's first line.
+        viewer.files.click(&tree.join("run"));
+        settle();
+        settle();
+        assert!(viewer.is_paged() && viewer.edit.is_enabled());
+        assert!(!viewer.pages.is_blank(0));
+        for dark in [false, true] {
+            let html = highlight::html(script, &opened(), dark);
+            assert!(html.matches("color:#").count() >= 4, "{html}");
+            let mut plain = html;
+            while let (Some(start), Some(end)) = (plain.find('<'), plain.find('>')) {
+                plain.replace_range(start..=end, "");
+            }
+            assert_eq!(plain, render::escape(script));
+        }
+        screenshot(&viewer, "script");
+        run("edit");
+        append("# end\n");
+        settle();
+        screenshot(&viewer, "code");
+        run("save");
+        let saved = tree.join("run");
+        let expected = format!("{script}# end\n");
+        assert_eq!(std::fs::read_to_string(&saved).unwrap(), expected);
+        // The file stays executable.
+        let permissions = std::fs::metadata(&saved).unwrap().permissions();
+        let mode = std::os::unix::fs::PermissionsExt::mode(&permissions);
+        assert_eq!(mode & 0o777, 0o755);
+        let start = std::time::Instant::now();
+        let large = script.repeat(highlight::MAX_LENGTH / script.len());
+        highlight::html(&large, &saved, false);
+        println!("Coloured {} bytes in {:?}", large.len(), start.elapsed());
         viewer.open(&path);
         settle();
         assert!(viewer.is_paged() && viewer.edit.is_enabled());

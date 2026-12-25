@@ -22,6 +22,16 @@ pub fn document(markdown: &str) -> String {
     page(&markdown_to_html(markdown, &options))
 }
 
+/// A page holding a text file, given as HTML in light and in dark colours.
+pub fn source(light: &str, dark: &str) -> String {
+    // HTML ignores the line break after <pre>, but would also ignore the first
+    // one of the text if there were none.
+    page(&format!(
+        "<div class=\"source\"><pre class=\"light\">\n{light}</pre>\
+         <pre class=\"dark\">\n{dark}</pre></div>"
+    ))
+}
+
 /// A page holding just an image.
 pub fn image(data: &[u8], media_type: &str) -> String {
     let data = gtk::glib::base64_encode(data);
@@ -48,7 +58,7 @@ fn page(body: &str) -> String {
     )
 }
 
-fn escape(text: &str) -> String {
+pub fn escape(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")

@@ -39,7 +39,7 @@ Installed-Size: $(du -sk "$root/usr" | cut -f1)
 Depends: $depends
 Section: text
 Priority: optional
-Description: View, edit and print Markdown files
+Description: View, edit and print Markdown and text files
  A small GTK application for reading, editing and printing Markdown files.
 CONTROL
 

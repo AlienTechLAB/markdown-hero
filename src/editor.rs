@@ -1,9 +1,11 @@
-//! A source editor for Markdown, built on GtkSourceView.
+//! A source editor for text files, built on GtkSourceView.
 
+use crate::highlight;
 use gtk::glib::translate::*;
 use gtk::prelude::*;
 use std::cell::Cell;
-use std::ffi::{c_char, c_void};
+use std::ffi::c_void;
+use std::path::Path;
 
 // Declared by hand for the same reason as in webkit.rs: building does not
 // require the libgtksourceview-4-dev package.
@@ -16,18 +18,6 @@ unsafe extern "C" {
     fn gtk_source_view_new() -> *mut gtk::ffi::GtkWidget;
     fn gtk_source_buffer_begin_not_undoable_action(buffer: *mut c_void);
     fn gtk_source_buffer_end_not_undoable_action(buffer: *mut c_void);
-    fn gtk_source_buffer_set_language(buffer: *mut c_void, language: *mut c_void);
-    fn gtk_source_buffer_set_style_scheme(buffer: *mut c_void, scheme: *mut c_void);
-    fn gtk_source_language_manager_get_default() -> *mut c_void;
-    fn gtk_source_language_manager_get_language(
-        manager: *mut c_void,
-        id: *const c_char,
-    ) -> *mut c_void;
-    fn gtk_source_style_scheme_manager_get_default() -> *mut c_void;
-    fn gtk_source_style_scheme_manager_get_scheme(
-        manager: *mut c_void,
-        id: *const c_char,
-    ) -> *mut c_void;
 }
 
 const FONT_SIZE_PT: f64 = 11.0;
@@ -53,25 +43,15 @@ impl Editor {
         view.set_property("highlight-current-line", true);
         view.set_property("auto-indent", true);
         view.set_property("tab-width", 4u32);
-        view.set_property("insert-spaces-instead-of-tabs", true);
 
         let buffer = view.buffer().expect("a text view has a buffer");
-        // SAFETY: the view's buffer is a GtkSourceBuffer. The manager and the
-        // language belong to the library, and a null language is allowed.
-        unsafe {
-            let language = gtk_source_language_manager_get_language(
-                gtk_source_language_manager_get_default(),
-                c"markdown".as_ptr(),
-            );
-            gtk_source_buffer_set_language(buffer.as_ptr().cast(), language);
-        }
-
         // Follow the desktop's light or dark theme, as the preview does.
         let was_dark = Cell::new(None);
         let follow_theme = move |view: &gtk::TextView| {
             let dark = is_dark(view);
             if was_dark.replace(Some(dark)) != Some(dark) {
-                set_scheme(view, dark);
+                let buffer = view.buffer().expect("a text view has a buffer");
+                highlight::set_scheme(&buffer, dark);
             }
         };
         follow_theme(&view);
@@ -103,7 +83,14 @@ impl Editor {
     }
 
     /// Replaces the document, which cannot be undone, and marks it unmodified.
-    pub fn load(&self, text: &str) {
+    pub fn load(&self, text: &str, path: &Path) {
+        highlight::set_language(&self.buffer, path, text);
+        // Keep to the kind of indentation the file has. Makefiles need tabs.
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let uses_tabs = name.to_lowercase().starts_with("makefile")
+            || text.lines().any(|line| line.starts_with('\t'));
+        self.view
+            .set_property("insert-spaces-instead-of-tabs", !uses_tabs);
         let buffer: *mut c_void = self.buffer.as_ptr().cast();
         // SAFETY: the buffer is a live GtkSourceBuffer, and the calls are paired.
         unsafe { gtk_source_buffer_begin_not_undoable_action(buffer) };
@@ -148,17 +135,4 @@ fn is_dark(view: &gtk::TextView) -> bool {
     view.style_context()
         .lookup_color("theme_base_color")
         .is_some_and(|c| 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue() < 0.5)
-}
-
-fn set_scheme(view: &gtk::TextView, dark: bool) {
-    let id = if dark { c"oblivion" } else { c"kate" };
-    let buffer = view.buffer().expect("a text view has a buffer");
-    // SAFETY: as for the language above; a null scheme is allowed too.
-    unsafe {
-        let scheme = gtk_source_style_scheme_manager_get_scheme(
-            gtk_source_style_scheme_manager_get_default(),
-            id.as_ptr(),
-        );
-        gtk_source_buffer_set_style_scheme(buffer.as_ptr().cast(), scheme);
-    }
 }

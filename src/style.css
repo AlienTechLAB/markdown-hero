@@ -35,6 +35,13 @@ li:has(> input[type=checkbox]) { list-style: none; margin-left: -1.4em; }
 .message h1 { border: 0; }
 body:has(> .image) { max-width: none; padding: 1rem; }
 .image { text-align: center; }
+body:has(> .source) { max-width: none; padding: 1rem; }
+.source pre { margin: 0; padding: 0; background: none; white-space: pre-wrap; tab-size: 4; }
+.source .dark { display: none; }
+@media screen and (prefers-color-scheme: dark) {
+  .source .light { display: none; }
+  .source .dark { display: block; }
+}
 
 @media print {
   :root { color-scheme: light; }
@@ -42,6 +49,7 @@ body:has(> .image) { max-width: none; padding: 1rem; }
   /* There is no scrolling on paper, so long code lines have to wrap. */
   pre { white-space: pre-wrap; border: 1px solid var(--line); }
   h1, h2, h3, h4, h5, h6 { break-after: avoid; }
+  .source pre { border: 0; font-size: 9pt; }
   tr, img { break-inside: avoid; }
   /* Fits on A4 and Letter. WebKit takes vh as 0 when printing. */
   .image img { max-height: 235mm; }

@@ -7,6 +7,8 @@ use gtk::{gio, glib, pango};
 use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
@@ -41,6 +43,28 @@ pub fn image_type(path: &Path) -> Option<&'static str> {
     Some(image.1)
 }
 
+fn is_supported(path: &Path) -> bool {
+    is_markdown(path) || image_type(path).is_some() || is_text(path)
+}
+
+/// Whether a file starts with something that looks like text.
+fn is_text(path: &Path) -> bool {
+    // Other kinds, such as pipes, could block forever.
+    if !path.is_file() {
+        return false;
+    }
+    let mut start = Vec::new();
+    let read = File::open(path).and_then(|file| file.take(4096).read_to_end(&mut start));
+    if read.is_err() || start.contains(&0) {
+        return false;
+    }
+    match std::str::from_utf8(&start) {
+        Ok(_) => true,
+        // A character may have been cut in half at the end.
+        Err(error) => error.error_len().is_none(),
+    }
+}
+
 fn extension(path: &Path) -> Option<String> {
     Some(path.extension()?.to_str()?.to_lowercase())
 }
@@ -49,6 +73,8 @@ fn extension(path: &Path) -> Option<String> {
 struct Entry {
     path: PathBuf,
     is_folder: bool,
+    /// Whether it can be opened.
+    is_enabled: bool,
 }
 
 impl Entry {
@@ -66,10 +92,6 @@ impl Entry {
             "text-x-generic-symbolic"
         }
     }
-
-    fn is_enabled(&self) -> bool {
-        self.is_folder || is_markdown(&self.path) || image_type(&self.path).is_some()
-    }
 }
 
 /// Lists a folder without its hidden files, with subfolders first.
@@ -79,8 +101,10 @@ fn list(folder: &Path) -> std::io::Result<Vec<Entry>> {
         let file = file?;
         if !file.file_name().as_encoded_bytes().starts_with(b".") {
             let path = file.path();
+            let is_folder = path.is_dir();
             entries.push(Entry {
-                is_folder: path.is_dir(),
+                is_folder,
+                is_enabled: is_folder || is_supported(&path),
                 path,
             });
         }
@@ -147,7 +171,7 @@ impl Files {
         });
         view.selection()
             .set_select_function(Some(Box::new(|_, model, path, _| {
-                entry_at(model, path).is_some_and(|e| e.is_enabled())
+                entry_at(model, path).is_some_and(|e| e.is_enabled)
             })));
 
         let scroller = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
@@ -177,7 +201,7 @@ impl Files {
                         view.expand_row(path, false);
                     }
                 }
-                Some(entry) if entry.is_enabled() => open(&entry.path),
+                Some(entry) if entry.is_enabled => open(&entry.path),
                 _ => {}
             }
         });
@@ -278,8 +302,12 @@ impl Files {
         if let Some(monitor) = &monitor {
             let weak = Rc::downgrade(self);
             let folder = folder.to_owned();
-            monitor.connect_changed(move |_, _, _, _| {
-                if let Some(files) = weak.upgrade() {
+            monitor.connect_changed(move |_, _, _, event| {
+                // Files that are being written to, like logs, change a lot.
+                if event != gio::FileMonitorEvent::Changed
+                    && event != gio::FileMonitorEvent::AttributeChanged
+                    && let Some(files) = weak.upgrade()
+                {
                     files.update_soon(&folder);
                 }
             });
@@ -372,7 +400,7 @@ impl Files {
             &[
                 (ICON, &entry.icon()),
                 (NAME, &entry.name()),
-                (ENABLED, &entry.is_enabled()),
+                (ENABLED, &entry.is_enabled),
                 (ENTRY, &glib::BoxedAnyObject::new(Some(entry.clone()))),
             ],
         );
