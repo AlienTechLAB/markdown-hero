@@ -3,9 +3,13 @@
 //! These are declared by hand and linked against the runtime library, so
 //! building does not require the libwebkit2gtk-4.1-dev package.
 
+use gtk::gio;
 use gtk::glib::{self, translate::*};
 use gtk::prelude::*;
+use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, c_char, c_int, c_void};
+use std::path::Path;
+use std::rc::Rc;
 
 #[link(
     name = "libwebkit2gtk-4.1.so.0",
@@ -33,6 +37,7 @@ unsafe extern "C" {
         operation: *mut c_void,
         page_setup: *mut gtk::ffi::GtkPageSetup,
     );
+    fn webkit_print_operation_print(operation: *mut c_void);
     fn webkit_print_operation_run_dialog(
         operation: *mut c_void,
         parent: *mut gtk::ffi::GtkWindow,
@@ -43,6 +48,8 @@ unsafe extern "C" {
 const POLICY_NAVIGATION: c_int = 0;
 const POLICY_NEW_WINDOW: c_int = 1;
 const NAVIGATION_LINK_CLICKED: c_int = 0;
+// A WebKitLoadEvent value.
+const LOAD_FINISHED: c_int = 3;
 
 /// Page margins suggested in the print dialog.
 const MARGIN_MM: f64 = 18.0;
@@ -123,6 +130,52 @@ impl WebView {
         });
     }
 
+    /// Calls `run` whenever a page and its images have finished loading.
+    pub fn connect_loaded(&self, run: impl Fn() + 'static) {
+        self.0.connect_local("load-changed", false, move |args| {
+            // SAFETY: argument 1 is an enum by the signal's definition.
+            let event = unsafe { glib::gobject_ffi::g_value_get_enum(args[1].to_glib_none().0) };
+            if event == LOAD_FINISHED {
+                run();
+            }
+            None
+        });
+    }
+
+    /// Prints to a PDF file without asking anything, then calls `done`.
+    pub fn print_to_pdf(&self, path: &Path, done: impl FnOnce(Result<(), glib::Error>) + 'static) {
+        let settings = gtk::PrintSettings::new();
+        // GTK's virtual printer goes by its translated name.
+        settings.set_printer(&glib::dgettext(Some("gtk30"), "Print to File"));
+        settings.set("output-file-format", Some("pdf"));
+        settings.set("output-uri", Some(&gio::File::for_path(path).uri()));
+        // SAFETY: as in `print` below.
+        let operation: glib::Object =
+            unsafe { from_glib_full(webkit_print_operation_new(self.ptr())) };
+        let operation_ptr: *mut c_void = operation.as_ptr().cast();
+
+        let failure = Rc::new(RefCell::new(None));
+        let error = failure.clone();
+        operation.connect_local("failed", false, move |args| {
+            error.replace(args[1].get::<glib::Error>().ok());
+            None
+        });
+        // The operation has to live until it has finished, which it also
+        // reports after a failure.
+        let finish = Cell::new(Some((operation.clone(), done)));
+        operation.connect_local("finished", false, move |_| {
+            if let Some((_operation, done)) = finish.take() {
+                done(failure.take().map_or(Ok(()), Err));
+            }
+            None
+        });
+        unsafe {
+            webkit_print_operation_set_print_settings(operation_ptr, settings.to_glib_none().0);
+            webkit_print_operation_set_page_setup(operation_ptr, page_setup().to_glib_none().0);
+            webkit_print_operation_print(operation_ptr);
+        }
+    }
+
     /// Shows the system print dialog. `name` is the suggested file name when
     /// printing to a file.
     pub fn print(
@@ -133,12 +186,7 @@ impl WebView {
     ) {
         let settings = gtk::PrintSettings::new();
         settings.set("output-basename", Some(name));
-        // GTK's default margins are only about 6 mm. WebKit ignores CSS @page.
-        let page_setup = gtk::PageSetup::new();
-        page_setup.set_top_margin(MARGIN_MM, gtk::Unit::Mm);
-        page_setup.set_bottom_margin(MARGIN_MM, gtk::Unit::Mm);
-        page_setup.set_left_margin(MARGIN_MM, gtk::Unit::Mm);
-        page_setup.set_right_margin(MARGIN_MM, gtk::Unit::Mm);
+        let page_setup = page_setup();
         // SAFETY: all pointers are live for the duration of the calls, and
         // from_glib_full takes over the reference returned by the constructor.
         unsafe {
@@ -155,4 +203,15 @@ impl WebView {
             webkit_print_operation_run_dialog(operation_ptr, parent.to_glib_none().0);
         }
     }
+}
+
+/// The default paper with wider margins, as GTK's are only about 6 mm. WebKit
+/// ignores CSS @page.
+fn page_setup() -> gtk::PageSetup {
+    let page_setup = gtk::PageSetup::new();
+    page_setup.set_top_margin(MARGIN_MM, gtk::Unit::Mm);
+    page_setup.set_bottom_margin(MARGIN_MM, gtk::Unit::Mm);
+    page_setup.set_left_margin(MARGIN_MM, gtk::Unit::Mm);
+    page_setup.set_right_margin(MARGIN_MM, gtk::Unit::Mm);
+    page_setup
 }

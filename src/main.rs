@@ -1,4 +1,6 @@
 mod editor;
+mod pages;
+mod pdf;
 mod render;
 mod source;
 mod webkit;
@@ -6,6 +8,7 @@ mod webkit;
 use editor::Editor;
 use gtk::prelude::*;
 use gtk::{gio, glib};
+use pages::Pages;
 use source::LineEnding;
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
@@ -23,6 +26,7 @@ fn main() -> glib::ExitCode {
             ("win.open", &["<Ctrl>o"][..]),
             ("win.save", &["<Ctrl>s"]),
             ("win.edit", &["<Ctrl>e"]),
+            ("win.pages", &["F9"]),
             ("win.print", &["<Ctrl>p"]),
             ("win.reload", &["<Ctrl>r", "F5"]),
             (
@@ -56,12 +60,17 @@ struct Viewer {
     header: gtk::HeaderBar,
     stack: gtk::Stack,
     web: WebView,
+    pages: Rc<Pages>,
     editor: Editor,
     print: gio::SimpleAction,
     reload: gio::SimpleAction,
     save: gio::SimpleAction,
     /// Whether the editor is shown instead of the preview.
     edit: gio::SimpleAction,
+    /// Whether the preview is shown as printed pages.
+    paged: gio::SimpleAction,
+    /// Counts page layouts, to recognise outdated ones.
+    layout: Cell<u32>,
     path: RefCell<Option<PathBuf>>,
     /// The file's contents when last read or written.
     on_disk: RefCell<Vec<u8>>,
@@ -85,6 +94,12 @@ impl Viewer {
         edit.set_tooltip_text(Some("Switch between editing and preview (Ctrl+E)"));
         edit.set_action_name(Some("win.edit"));
 
+        let paged = gtk::ToggleButton::with_label("Pages");
+        paged.set_tooltip_text(Some(
+            "Show the preview as printed pages (F9)\nTurn off to click links and select text",
+        ));
+        paged.set_action_name(Some("win.pages"));
+
         let save = gtk::Button::with_label("Save");
         save.set_tooltip_text(Some("Save (Ctrl+S)"));
         save.set_action_name(Some("win.save"));
@@ -107,14 +122,17 @@ impl Viewer {
         header.pack_start(&save);
         header.pack_end(&about);
         header.pack_end(&print);
+        header.pack_end(&paged);
 
         let web = WebView::new();
+        let pages = Pages::new();
         let editor = Editor::new();
         let stack = gtk::Stack::new();
         stack.add(web.widget());
+        stack.add(pages.widget());
         stack.add(editor.widget());
         let window = gtk::ApplicationWindow::new(app);
-        window.set_default_size(900, 1000);
+        window.set_default_size(1080, 1000);
         window.set_icon_name(Some("text-x-generic"));
         window.set_titlebar(Some(&header));
         window.add(&stack);
@@ -124,11 +142,14 @@ impl Viewer {
             header,
             stack,
             web,
+            pages,
             editor,
             print: gio::SimpleAction::new("print", None),
             reload: gio::SimpleAction::new("reload", None),
             save: gio::SimpleAction::new("save", None),
             edit: gio::SimpleAction::new_stateful("edit", None, &false.to_variant()),
+            paged: gio::SimpleAction::new_stateful("pages", None, &true.to_variant()),
+            layout: Cell::new(0),
             path: RefCell::new(None),
             on_disk: RefCell::default(),
             line_ending: Cell::default(),
@@ -139,6 +160,12 @@ impl Viewer {
         let weak = Rc::downgrade(&viewer);
         viewer.web.connect_navigation(move |uri, clicked| {
             weak.upgrade().is_some_and(|v| v.navigate(uri, clicked))
+        });
+        let weak = Rc::downgrade(&viewer);
+        viewer.web.connect_loaded(move || {
+            if let Some(viewer) = weak.upgrade() {
+                viewer.lay_out_pages();
+            }
         });
         let weak = Rc::downgrade(&viewer);
         viewer.editor.connect_changed(move || {
@@ -179,12 +206,14 @@ impl Viewer {
         self.reload.set_enabled(false);
         self.save.set_enabled(false);
         self.edit.set_enabled(false);
+        self.paged.set_enabled(false);
         self.add_action(&self.print, Self::print);
         self.add_action(&self.reload, Self::reload);
         self.add_action(&self.save, |v| {
             v.save();
         });
         self.add_action(&self.edit, |v| v.set_editing(!v.is_editing()));
+        self.add_action(&self.paged, |v| v.set_paged(!v.is_paged()));
         for (name, run) in [
             ("open", Self::choose_file as fn(&Self)),
             ("about", Self::show_about),
@@ -269,7 +298,9 @@ impl Viewer {
         self.reload.set_enabled(true);
         self.edit.set_enabled(decoded.is_some());
         let (text, line_ending) = decoded.unwrap_or_default();
-        self.path.replace(Some(path.to_owned()));
+        if self.path.replace(Some(path.to_owned())).as_deref() != Some(path) {
+            self.pages.clear();
+        }
         self.on_disk.replace(bytes);
         self.line_ending.set(line_ending);
         self.editor.load(&text);
@@ -311,13 +342,73 @@ impl Viewer {
     }
 
     fn is_editing(&self) -> bool {
-        self.edit.state().and_then(|s| s.get()).unwrap_or(false)
+        is_on(&self.edit)
+    }
+
+    fn is_paged(&self) -> bool {
+        is_on(&self.paged)
+    }
+
+    fn set_paged(&self, paged: bool) {
+        self.paged.set_state(&paged.to_variant());
+        self.show_preview();
+    }
+
+    fn show_preview(&self) {
+        if self.is_paged() {
+            self.stack.set_visible_child(self.pages.widget());
+            self.pages.focus();
+        } else {
+            self.stack.set_visible_child(self.web.widget());
+            self.web.widget().grab_focus();
+        }
+    }
+
+    /// Prints the preview in the background to find out what its pages are.
+    fn lay_out_pages(self: &Rc<Self>) {
+        if self.path.borrow().is_none() {
+            return;
+        }
+        let layout = self.layout.get() + 1;
+        self.layout.set(layout);
+        // The runtime directory is private to the user.
+        let name = format!(
+            "markdown-viewer-{}-{}.pdf",
+            std::process::id(),
+            glib::uuid_string_random()
+        );
+        let file = glib::user_runtime_dir().join(name);
+        let weak = Rc::downgrade(self);
+        self.web.print_to_pdf(&file.clone(), move |result| {
+            let data = std::fs::read(&file);
+            // It does not exist if printing failed.
+            let _ = std::fs::remove_file(&file);
+            let Some(viewer) = weak.upgrade().filter(|v| v.layout.get() == layout) else {
+                return;
+            };
+            let pages = result
+                .map_err(|error| error.to_string())
+                .and_then(|()| data.map_err(|error| error.to_string()))
+                .and_then(|data| pdf::pages(data).map_err(|error| error.to_string()));
+            match pages {
+                Ok(pages) => viewer.pages.show(pages),
+                Err(error) => {
+                    viewer.pages.clear();
+                    viewer.paged.set_state(&false.to_variant());
+                    if !viewer.is_editing() {
+                        viewer.show_preview();
+                    }
+                    viewer.show_error(&format!("Could not lay out the pages: {error}"));
+                }
+            }
+        });
     }
 
     fn set_editing(&self, editing: bool) {
         self.edit.set_state(&editing.to_variant());
         // Printing uses the preview, which may be out of date while editing.
         self.print.set_enabled(!editing);
+        self.paged.set_enabled(!editing);
         if editing {
             self.stack.set_visible_child(self.editor.widget());
             self.editor.focus();
@@ -326,8 +417,7 @@ impl Viewer {
             if self.stale.replace(false) {
                 self.render();
             }
-            self.stack.set_visible_child(self.web.widget());
-            self.web.widget().grab_focus();
+            self.show_preview();
         }
     }
 
@@ -360,6 +450,7 @@ impl Viewer {
 
     fn set_zoom(&self, level: f64) {
         self.web.set_zoom(level);
+        self.pages.set_zoom(level);
         self.editor.set_zoom(level);
     }
 
@@ -491,6 +582,11 @@ impl Viewer {
     }
 }
 
+/// The state of an on/off action.
+fn is_on(action: &gio::SimpleAction) -> bool {
+    action.state().and_then(|s| s.get()).unwrap_or(false)
+}
+
 /// The build time in the user's time zone.
 fn build_time() -> String {
     env!("MARKDOWN_VIEWER_BUILD_TIME")
@@ -531,6 +627,24 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+    }
+
+    /// Saves a picture of the window, if `SCREENSHOTS` names a folder for it.
+    fn screenshot(viewer: &Viewer, name: &str) {
+        let Some(folder) = std::env::var_os("SCREENSHOTS") else {
+            return;
+        };
+        let (width, height) = viewer.window.size();
+        let format = gtk::cairo::Format::Rgb24;
+        let mut surface = gtk::cairo::ImageSurface::create(format, width, height).unwrap();
+        viewer
+            .window
+            .draw(&gtk::cairo::Context::new(&surface).unwrap());
+        let mut image = format!("P6 {width} {height} 255\n").into_bytes();
+        for pixel in surface.data().unwrap().chunks(4) {
+            image.extend([pixel[2], pixel[1], pixel[0]]);
+        }
+        std::fs::write(Path::new(&folder).join(format!("{name}.ppm")), image).unwrap();
     }
 
     /// Answers the next question the viewer asks.
@@ -629,6 +743,53 @@ mod tests {
         run("reload");
         assert!(asked.get() && !viewer.editor.is_modified());
         assert!(!viewer.editor.text().contains("four"));
+
+        // The preview shows the pages that would be printed.
+        let section = "## Section\n\nSome [linked](http://example.org) text.\n\n".repeat(400);
+        std::fs::write(&path, &section).unwrap();
+        run("reload");
+        settle();
+        settle();
+        let (count, selected, y) = viewer.pages.state();
+        assert!(count > 20 && selected == Some(0) && y == 0.0, "{count} {y}");
+        viewer.pages.click(count as i32 - 1);
+        assert_eq!(viewer.pages.state().1, Some(count as i32 - 1));
+        viewer.pages.click(15);
+        let before = viewer.pages.state();
+        assert_eq!(before.1, Some(15));
+        // Refreshing and zooming stay on the same page.
+        run("reload");
+        settle();
+        settle();
+        assert_eq!(viewer.pages.state(), before);
+        run("zoom-in");
+        settle();
+        assert_eq!(viewer.pages.state().1, Some(15));
+        screenshot(&viewer, "pages");
+        run("zoom-reset");
+        run("pages");
+        assert_eq!(
+            viewer.stack.visible_child().as_ref(),
+            Some(viewer.web.widget())
+        );
+        run("pages");
+        // Another file starts at the top.
+        let other = folder.join("other.md");
+        std::fs::write(&other, "# Short").unwrap();
+        viewer.open(&other);
+        settle();
+        settle();
+        assert_eq!(viewer.pages.state(), (1, Some(0), 0.0));
+        std::fs::write(&path, section.repeat(4)).unwrap();
+        viewer.open(&path);
+        settle();
+        settle();
+        settle();
+        let count = viewer.pages.state().0 as i32;
+        viewer.pages.click(count - 2);
+        settle();
+        assert_eq!(viewer.pages.state().1, Some(count - 2));
+        screenshot(&viewer, "long");
 
         // Files that cannot be saved faithfully are only shown.
         std::fs::write(&path, b"caf\xe9").unwrap();
