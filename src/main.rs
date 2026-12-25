@@ -58,6 +58,7 @@ struct Viewer {
     web: WebView,
     editor: Editor,
     print: gio::SimpleAction,
+    reload: gio::SimpleAction,
     save: gio::SimpleAction,
     /// Whether the editor is shown instead of the preview.
     edit: gio::SimpleAction,
@@ -74,6 +75,11 @@ impl Viewer {
         let open = gtk::Button::with_label("Open");
         open.set_tooltip_text(Some("Open a file (Ctrl+O)"));
         open.set_action_name(Some("win.open"));
+
+        let reload =
+            gtk::Button::from_icon_name(Some("view-refresh-symbolic"), gtk::IconSize::Button);
+        reload.set_tooltip_text(Some("Reload the file from disk (Ctrl+R or F5)"));
+        reload.set_action_name(Some("win.reload"));
 
         let edit = gtk::ToggleButton::with_label("Edit");
         edit.set_tooltip_text(Some("Switch between editing and preview (Ctrl+E)"));
@@ -96,6 +102,7 @@ impl Viewer {
         header.set_show_close_button(true);
         header.set_title(Some(APP_NAME));
         header.pack_start(&open);
+        header.pack_start(&reload);
         header.pack_start(&edit);
         header.pack_start(&save);
         header.pack_end(&about);
@@ -119,6 +126,7 @@ impl Viewer {
             web,
             editor,
             print: gio::SimpleAction::new("print", None),
+            reload: gio::SimpleAction::new("reload", None),
             save: gio::SimpleAction::new("save", None),
             edit: gio::SimpleAction::new_stateful("edit", None, &false.to_variant()),
             path: RefCell::new(None),
@@ -168,16 +176,17 @@ impl Viewer {
 
     fn add_actions(self: &Rc<Self>) {
         self.print.set_enabled(false);
+        self.reload.set_enabled(false);
         self.save.set_enabled(false);
         self.edit.set_enabled(false);
         self.add_action(&self.print, Self::print);
+        self.add_action(&self.reload, Self::reload);
         self.add_action(&self.save, |v| {
             v.save();
         });
         self.add_action(&self.edit, |v| v.set_editing(!v.is_editing()));
         for (name, run) in [
             ("open", Self::choose_file as fn(&Self)),
-            ("reload", Self::reload),
             ("about", Self::show_about),
             ("zoom-in", |v| v.set_zoom((v.web.zoom() * 1.1).min(5.0))),
             ("zoom-out", |v| v.set_zoom((v.web.zoom() / 1.1).max(0.3))),
@@ -257,6 +266,7 @@ impl Viewer {
             }
         };
         let decoded = source::decode(&bytes);
+        self.reload.set_enabled(true);
         self.edit.set_enabled(decoded.is_some());
         let (text, line_ending) = decoded.unwrap_or_default();
         self.path.replace(Some(path.to_owned()));
@@ -555,6 +565,10 @@ mod tests {
         let read = || std::fs::read_to_string(&path).unwrap();
 
         let viewer = Viewer::new(&app);
+        // Tests run on a worker thread, but WebKit would destroy its shared
+        // context on the main thread at exit, and abort. Keep it alive instead.
+        let context: glib::Object = viewer.web.widget().property("web-context");
+        std::mem::forget(context);
         let run = |name: &str| viewer.window.lookup_action(name).unwrap().activate(None);
         let buffer = || {
             let scroller = viewer.editor.widget().clone();
@@ -562,11 +576,19 @@ mod tests {
             view.downcast::<gtk::TextView>().unwrap().buffer().unwrap()
         };
         let append = |text: &str| buffer().insert(&mut buffer().end_iter(), text);
-        assert!(!viewer.edit.is_enabled());
+        assert!(!viewer.edit.is_enabled() && !viewer.reload.is_enabled());
 
         viewer.open(&path);
         settle();
         assert!(!viewer.is_editing() && !viewer.save.is_enabled());
+
+        // Reloading picks up a change by another program.
+        std::fs::write(&path, "# New\r\n").unwrap();
+        run("reload");
+        assert_eq!(viewer.editor.text(), "# New\n");
+        std::fs::write(&path, "# One\r\n").unwrap();
+        run("reload");
+        assert!(!viewer.is_editing());
 
         // Edit, preview and save.
         run("edit");
