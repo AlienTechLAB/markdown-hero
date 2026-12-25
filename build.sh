@@ -37,7 +37,7 @@ Version: $version
 Architecture: $arch
 Maintainer: $maintainer
 Installed-Size: $(du -sk "$root/usr" | cut -f1)
-Depends: $depends
+Depends: $depends, librsvg2-common
 Section: text
 Priority: optional
 Description: View, edit and print Markdown and text files

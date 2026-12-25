@@ -10,7 +10,7 @@ mod webkit;
 use editor::Editor;
 use files::Files;
 use gtk::prelude::*;
-use gtk::{gio, glib};
+use gtk::{gdk_pixbuf, gio, glib};
 use pages::Pages;
 use source::LineEnding;
 use std::cell::{Cell, RefCell};
@@ -205,7 +205,7 @@ impl Viewer {
 
         let window = gtk::ApplicationWindow::new(app);
         window.set_default_size(1080, 1000);
-        window.set_icon_name(Some(icon_name()));
+        window.set_icon(icon(128).as_ref());
         window.set_titlebar(Some(&header));
         window.add(&paned);
 
@@ -776,7 +776,7 @@ impl Viewer {
         let dialog = gtk::AboutDialog::new();
         dialog.set_transient_for(Some(&self.window));
         dialog.set_modal(true);
-        dialog.set_logo_icon_name(Some(icon_name()));
+        dialog.set_logo(icon(128).as_ref());
         dialog.set_program_name(APP_NAME);
         dialog.set_version(Some(env!("CARGO_PKG_VERSION")));
         dialog.set_comments(Some(&format!(
@@ -785,7 +785,20 @@ impl Viewer {
             build_time()
         )));
         dialog.connect_response(|dialog, _| dialog.close());
+        dialog.set_website(Some("http://alientechlab.com"));
+        dialog.set_website_label(Some("alientechlab.com"));
+        // The header otherwise holds a switcher for pages that are not used.
+        dialog.set_title("About");
+        if let Some(header) = dialog
+            .header_bar()
+            .and_then(|header| header.downcast::<gtk::HeaderBar>().ok())
+        {
+            header.set_custom_title(gtk::Widget::NONE);
+            header.set_title(Some("About"));
+        }
         dialog.show();
+        // Without this, a text cursor appears in the name.
+        dialog.set_focus(gtk::Widget::NONE);
     }
 
     fn show_error(&self, text: &str) {
@@ -798,12 +811,12 @@ fn is_on(action: &gio::SimpleAction) -> bool {
     action.state().and_then(|s| s.get()).unwrap_or(false)
 }
 
-/// The app's own icon, which is only there once the app is installed.
-fn icon_name() -> &'static str {
-    match gtk::IconTheme::default() {
-        Some(theme) if theme.has_icon(APP_ID) => APP_ID,
-        _ => "text-x-generic",
-    }
+/// The app's icon, which is built in so that it does not need installing.
+fn icon(size: i32) -> Option<gdk_pixbuf::Pixbuf> {
+    let data = glib::Bytes::from_static(include_bytes!("../local.MarkdownViewer.svg"));
+    let stream = gio::MemoryInputStream::from_bytes(&data);
+    let cancellable = gio::Cancellable::NONE;
+    gdk_pixbuf::Pixbuf::from_stream_at_scale(&stream, size, size, true, cancellable).ok()
 }
 
 /// The build time in the user's time zone.
@@ -843,16 +856,14 @@ mod tests {
     }
 
     /// Saves a picture of the window, if `SCREENSHOTS` names a folder for it.
-    fn screenshot(viewer: &Viewer, name: &str) {
+    fn screenshot(window: &(impl IsA<gtk::Window> + IsA<gtk::Widget>), name: &str) {
         let Some(folder) = std::env::var_os("SCREENSHOTS") else {
             return;
         };
-        let (width, height) = viewer.window.size();
+        let (width, height) = window.size();
         let format = gtk::cairo::Format::Rgb24;
         let mut surface = gtk::cairo::ImageSurface::create(format, width, height).unwrap();
-        viewer
-            .window
-            .draw(&gtk::cairo::Context::new(&surface).unwrap());
+        window.draw(&gtk::cairo::Context::new(&surface).unwrap());
         let mut image = format!("P6 {width} {height} 255\n").into_bytes();
         for pixel in surface.data().unwrap().chunks(4) {
             image.extend([pixel[2], pixel[1], pixel[0]]);
@@ -904,6 +915,18 @@ mod tests {
         };
         let append = |text: &str| buffer().insert(&mut buffer().end_iter(), text);
         assert!(!viewer.edit.is_enabled() && !viewer.reload.is_enabled());
+
+        run("about");
+        settle();
+        let about = gtk::Window::list_toplevels()
+            .into_iter()
+            .find_map(|window| window.downcast::<gtk::AboutDialog>().ok())
+            .unwrap();
+        assert!(about.logo().is_some());
+        assert_eq!(about.website_label().unwrap(), "alientechlab.com");
+        screenshot(&about, "about");
+        about.close();
+        settle();
 
         viewer.open(&path);
         settle();
@@ -990,7 +1013,7 @@ mod tests {
         assert_eq!(resize(600), 400);
         assert_eq!(resize(276), 260);
         assert_eq!(viewer.pages.state(), before);
-        screenshot(&viewer, "pages");
+        screenshot(&viewer.window, "pages");
         run("zoom-reset");
         run("pages");
         assert_eq!(
@@ -1012,7 +1035,7 @@ mod tests {
         assert_eq!(zoom(50), "50%");
         assert!((viewer.web.zoom() - 0.5).abs() < 0.001);
         assert_eq!(viewer.pages.state().1, Some(3));
-        screenshot(&viewer, "small");
+        screenshot(&viewer.window, "small");
         run("zoom-in");
         assert_eq!(viewer.zoom_label.text(), "55%");
         assert_eq!(zoom(100), "100%");
@@ -1033,7 +1056,7 @@ mod tests {
         viewer.pages.click(count - 2);
         settle();
         assert_eq!(viewer.pages.state().1, Some(count - 2));
-        screenshot(&viewer, "long");
+        screenshot(&viewer.window, "long");
 
         // The folder tree.
         let tree = folder.join("tree");
@@ -1113,7 +1136,7 @@ mod tests {
         viewer.files.click(&tree.join("b.md"));
         assert!(asked.get() && viewer.is_editing());
         assert_eq!(viewer.files.selected(), Some(tree.join("Sub/deep/c.md")));
-        screenshot(&viewer, "files");
+        screenshot(&viewer.window, "files");
         let asked = answer(gtk::ResponseType::No);
         viewer.files.click(&tree.join("pic.svg"));
         settle();
@@ -1125,7 +1148,7 @@ mod tests {
         settle();
         assert_eq!(viewer.pages.state().0, 1);
         assert!(!viewer.pages.is_blank(0));
-        screenshot(&viewer, "image");
+        screenshot(&viewer.window, "image");
 
         // Text files have colours, here recognised by the script's first line.
         viewer.files.click(&tree.join("run"));
@@ -1142,11 +1165,11 @@ mod tests {
             }
             assert_eq!(plain, render::escape(script));
         }
-        screenshot(&viewer, "script");
+        screenshot(&viewer.window, "script");
         run("edit");
         append("# end\n");
         settle();
-        screenshot(&viewer, "code");
+        screenshot(&viewer.window, "code");
         run("save");
         let saved = tree.join("run");
         let expected = format!("{script}# end\n");
