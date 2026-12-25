@@ -22,6 +22,14 @@ pub fn document(markdown: &str) -> String {
     page(&markdown_to_html(markdown, &options))
 }
 
+/// A page holding just an image.
+pub fn image(data: &[u8], media_type: &str) -> String {
+    let data = gtk::glib::base64_encode(data);
+    page(&format!(
+        "<div class=\"image\"><img src=\"data:{media_type};base64,{data}\"></div>"
+    ))
+}
+
 /// A page holding just a centred heading and a line of text.
 pub fn message(heading: &str, text: &str) -> String {
     page(&format!(
@@ -66,6 +74,11 @@ mod tests {
     #[test]
     fn front_matter_is_hidden() {
         assert!(!document("---\ntitle: secret\n---\n\n# Hi").contains("secret"));
+    }
+
+    #[test]
+    fn images_are_embedded() {
+        assert!(image(b"<svg/>", "image/svg+xml").contains("data:image/svg+xml;base64,PHN2Zy8+"));
     }
 
     #[test]

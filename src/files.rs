@@ -1,0 +1,429 @@
+//! A tree of the files in a folder. Folders are read when they are expanded,
+//! and then watched for changes.
+
+use gtk::prelude::*;
+use gtk::{gio, glib, pango};
+use std::cell::RefCell;
+use std::cmp::Reverse;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::Duration;
+
+pub const MARKDOWN: [&str; 4] = ["md", "markdown", "mdown", "mkd"];
+/// Image file extensions with their media types.
+pub const IMAGES: [(&str, &str); 4] = [
+    ("jpg", "image/jpeg"),
+    ("jpeg", "image/jpeg"),
+    ("png", "image/png"),
+    ("svg", "image/svg+xml"),
+];
+
+/// How long to wait for more changes before reading a folder again.
+const CHANGE_DELAY: Duration = Duration::from_millis(200);
+
+// Columns of the tree.
+const ICON: u32 = 0;
+const NAME: u32 = 1;
+const ENABLED: u32 = 2;
+/// An `Option<Entry>`, which is `None` for a remark instead of a file.
+const ENTRY: u32 = 3;
+
+pub fn is_markdown(path: &Path) -> bool {
+    extension(path).is_some_and(|e| MARKDOWN.contains(&e.as_str()))
+}
+
+/// The media type, if this is an image that can be shown.
+pub fn image_type(path: &Path) -> Option<&'static str> {
+    let extension = extension(path)?;
+    let image = IMAGES.iter().find(|(e, _)| *e == extension)?;
+    Some(image.1)
+}
+
+fn extension(path: &Path) -> Option<String> {
+    Some(path.extension()?.to_str()?.to_lowercase())
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Entry {
+    path: PathBuf,
+    is_folder: bool,
+}
+
+impl Entry {
+    fn name(&self) -> String {
+        let name = self.path.file_name().unwrap_or(self.path.as_os_str());
+        name.to_string_lossy().into_owned()
+    }
+
+    fn icon(&self) -> &'static str {
+        if self.is_folder {
+            "folder-symbolic"
+        } else if image_type(&self.path).is_some() {
+            "image-x-generic-symbolic"
+        } else {
+            "text-x-generic-symbolic"
+        }
+    }
+
+    fn is_enabled(&self) -> bool {
+        self.is_folder || is_markdown(&self.path) || image_type(&self.path).is_some()
+    }
+}
+
+/// Lists a folder without its hidden files, with subfolders first.
+fn list(folder: &Path) -> std::io::Result<Vec<Entry>> {
+    let mut entries = Vec::new();
+    for file in std::fs::read_dir(folder)? {
+        let file = file?;
+        if !file.file_name().as_encoded_bytes().starts_with(b".") {
+            let path = file.path();
+            entries.push(Entry {
+                is_folder: path.is_dir(),
+                path,
+            });
+        }
+    }
+    entries.sort_by_cached_key(|e| (Reverse(e.is_folder), e.name().to_lowercase(), e.name()));
+    Ok(entries)
+}
+
+/// A folder whose contents are in the tree.
+struct Folder {
+    /// Its row, or `None` for the root.
+    row: Option<gtk::TreeRowReference>,
+    /// Reports changes for as long as it exists.
+    _monitor: Option<gio::FileMonitor>,
+    /// Whether a change is waiting to be handled.
+    changed: bool,
+}
+
+pub struct Files {
+    scroller: gtk::ScrolledWindow,
+    view: gtk::TreeView,
+    store: gtk::TreeStore,
+    root: RefCell<Option<PathBuf>>,
+    folders: RefCell<HashMap<PathBuf, Folder>>,
+}
+
+impl Files {
+    /// Calls `open` with each file the user picks.
+    pub fn new(open: impl Fn(&Path) + 'static) -> Rc<Self> {
+        let store = gtk::TreeStore::new(&[
+            glib::Type::STRING,
+            glib::Type::STRING,
+            glib::Type::BOOL,
+            glib::BoxedAnyObject::static_type(),
+        ]);
+        let view = gtk::TreeView::with_model(&store);
+        view.set_headers_visible(false);
+        view.set_activate_on_single_click(true);
+        view.set_enable_search(true);
+        view.set_search_column(NAME as i32);
+
+        let column = gtk::TreeViewColumn::new();
+        let icon = gtk::CellRendererPixbuf::new();
+        icon.set_padding(4, 4);
+        TreeViewColumnExt::pack_start(&column, &icon, false);
+        TreeViewColumnExt::add_attribute(&column, &icon, "icon-name", ICON as i32);
+        TreeViewColumnExt::add_attribute(&column, &icon, "sensitive", ENABLED as i32);
+        let name = gtk::CellRendererText::new();
+        name.set_ellipsize(pango::EllipsizeMode::Middle);
+        TreeViewColumnExt::pack_start(&column, &name, true);
+        TreeViewColumnExt::add_attribute(&column, &name, "text", NAME as i32);
+        TreeViewColumnExt::add_attribute(&column, &name, "sensitive", ENABLED as i32);
+        view.append_column(&column);
+        // Names are shortened to fit, so show them in full on hover.
+        view.set_has_tooltip(true);
+        view.connect_query_tooltip(|view, x, y, _, tooltip| {
+            let (x, y) = view.convert_widget_to_bin_window_coords(x, y);
+            let entry = view
+                .path_at_pos(x, y)
+                .and_then(|(path, ..)| path)
+                .and_then(|path| entry_at(&view.model()?, &path));
+            tooltip.set_text(entry.as_ref().map(Entry::name).as_deref());
+            entry.is_some()
+        });
+        view.selection()
+            .set_select_function(Some(Box::new(|_, model, path, _| {
+                entry_at(model, path).is_some_and(|e| e.is_enabled())
+            })));
+
+        let scroller = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
+        scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+        scroller.add(&view);
+
+        let files = Rc::new(Self {
+            scroller,
+            view,
+            store,
+            root: RefCell::default(),
+            folders: RefCell::default(),
+        });
+        let weak = Rc::downgrade(&files);
+        files.view.connect_test_expand_row(move |_, iter, _| {
+            if let Some(files) = weak.upgrade()
+                && let Some(entry) = files.entry(iter)
+            {
+                files.load(&entry.path, Some(iter));
+            }
+            glib::Propagation::Proceed
+        });
+        files.view.connect_row_activated(move |view, path, _| {
+            match view.model().and_then(|model| entry_at(&model, path)) {
+                Some(entry) if entry.is_folder => {
+                    if !view.collapse_row(path) {
+                        view.expand_row(path, false);
+                    }
+                }
+                Some(entry) if entry.is_enabled() => open(&entry.path),
+                _ => {}
+            }
+        });
+        files
+    }
+
+    pub fn widget(&self) -> &gtk::Widget {
+        self.scroller.upcast_ref()
+    }
+
+    pub fn focus(&self) {
+        self.view.grab_focus();
+    }
+
+    pub fn set_root(self: &Rc<Self>, folder: &Path) {
+        self.folders.take();
+        self.store.clear();
+        self.root.replace(Some(folder.to_owned()));
+        self.load(folder, None);
+    }
+
+    /// Selects a file, expanding the folders that lead to it. If it is not in
+    /// the current folder, its own folder becomes the current one.
+    pub fn show(self: &Rc<Self>, file: &Path) {
+        let is_inside = |root: &PathBuf| file.starts_with(root);
+        if !self.root.borrow().as_ref().is_some_and(is_inside) {
+            self.set_root(file.parent().unwrap_or(Path::new("/")));
+        }
+        match self.find(file) {
+            Some(iter) => {
+                let path = self.store.path(&iter);
+                let column = gtk::TreeViewColumn::NONE;
+                self.view
+                    .scroll_to_cell(path.as_ref(), column, false, 0.0, 0.0);
+                // The cursor also selects the row, and starts keyboard use there.
+                if let Some(path) = path {
+                    self.view.set_cursor(&path, column, false);
+                }
+            }
+            None => self.view.selection().unselect_all(),
+        }
+    }
+
+    pub fn unselect(&self) {
+        self.view.selection().unselect_all();
+    }
+
+    /// Finds a file's row, expanding the folders that lead to it.
+    fn find(self: &Rc<Self>, file: &Path) -> Option<gtk::TreeIter> {
+        let root = self.root.borrow().clone()?;
+        let mut path = root.clone();
+        let mut found = None;
+        for name in file.strip_prefix(&root).ok()? {
+            if let Some(folder) = &found {
+                self.view.expand_row(&self.store.path(folder)?, false);
+            }
+            path.push(name);
+            found = self
+                .children(found.as_ref())
+                .find(|iter| self.entry(iter).is_some_and(|e| e.path == path));
+            found.as_ref()?;
+        }
+        found
+    }
+
+    fn entry(&self, iter: &gtk::TreeIter) -> Option<Entry> {
+        entry(self.store.upcast_ref(), iter)
+    }
+
+    fn children(
+        &self,
+        parent: Option<&gtk::TreeIter>,
+    ) -> impl Iterator<Item = gtk::TreeIter> + use<> {
+        let store = self.store.clone();
+        std::iter::successors(store.iter_children(parent), move |iter| {
+            let next = *iter;
+            store.iter_next(&next).then_some(next)
+        })
+    }
+
+    /// Reads a folder into the tree, unless that has been done already.
+    fn load(self: &Rc<Self>, folder: &Path, row: Option<&gtk::TreeIter>) {
+        if self.folders.borrow().contains_key(folder) {
+            return;
+        }
+        let monitor = gio::File::for_path(folder)
+            .monitor_directory(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE)
+            .ok();
+        if let Some(monitor) = &monitor {
+            let weak = Rc::downgrade(self);
+            let folder = folder.to_owned();
+            monitor.connect_changed(move |_, _, _, _| {
+                if let Some(files) = weak.upgrade() {
+                    files.update_soon(&folder);
+                }
+            });
+        }
+        let row = row
+            .and_then(|iter| self.store.path(iter))
+            .and_then(|path| gtk::TreeRowReference::new(&self.store, &path));
+        let state = Folder {
+            row,
+            _monitor: monitor,
+            changed: false,
+        };
+        self.folders.borrow_mut().insert(folder.to_owned(), state);
+        self.update(folder);
+    }
+
+    /// Updates a folder after a moment, as changes often come in groups.
+    fn update_soon(self: &Rc<Self>, folder: &Path) {
+        match self.folders.borrow_mut().get_mut(folder) {
+            Some(state) if !state.changed => state.changed = true,
+            _ => return,
+        }
+        let weak = Rc::downgrade(self);
+        let folder = folder.to_owned();
+        glib::timeout_add_local_once(CHANGE_DELAY, move || {
+            if let Some(files) = weak.upgrade() {
+                if let Some(state) = files.folders.borrow_mut().get_mut(&folder) {
+                    state.changed = false;
+                }
+                files.update(&folder);
+            }
+        });
+    }
+
+    /// Makes the rows of a folder match its contents. Rows that are still
+    /// right are left alone, so they stay expanded and selected.
+    fn update(&self, folder: &Path) {
+        let row = match self.folders.borrow().get(folder) {
+            Some(state) => state.row.clone(),
+            None => return,
+        };
+        let parent = match row {
+            Some(row) => match row.path().and_then(|path| self.store.iter(&path)) {
+                Some(iter) => Some(iter),
+                None => return,
+            },
+            None => None,
+        };
+        let parent = parent.as_ref();
+        let (entries, remark) = match list(folder) {
+            Ok(entries) => (entries, "Empty folder".to_owned()),
+            Err(error) => (Vec::new(), error.to_string()),
+        };
+
+        let mut old = Vec::new();
+        let mut outdated = Vec::new();
+        for iter in self.children(parent) {
+            match self.entry(&iter) {
+                Some(entry) if entries.contains(&entry) => old.push((entry, iter)),
+                entry => outdated.push((entry, iter)),
+            }
+        }
+        // Both lists have the same order, so this only fills in the gaps.
+        let mut old = old.into_iter().peekable();
+        for entry in &entries {
+            if old.next_if(|(o, _)| o == entry).is_none() {
+                let iter = self
+                    .store
+                    .insert_before(parent, old.peek().map(|(_, iter)| iter));
+                self.fill(&iter, entry);
+            }
+        }
+        if entries.is_empty() {
+            self.add_remark(parent, &remark);
+        }
+        // Last, because a folder without rows would collapse.
+        for (entry, iter) in outdated {
+            if let Some(entry) = entry {
+                self.folders
+                    .borrow_mut()
+                    .retain(|path, _| !path.starts_with(&entry.path));
+            }
+            self.store.remove(&iter);
+        }
+    }
+
+    fn fill(&self, iter: &gtk::TreeIter, entry: &Entry) {
+        self.store.set(
+            iter,
+            &[
+                (ICON, &entry.icon()),
+                (NAME, &entry.name()),
+                (ENABLED, &entry.is_enabled()),
+                (ENTRY, &glib::BoxedAnyObject::new(Some(entry.clone()))),
+            ],
+        );
+        if entry.is_folder {
+            // Rows need a child to be expandable.
+            self.add_remark(Some(iter), "Loading…");
+        }
+    }
+
+    fn add_remark(&self, parent: Option<&gtk::TreeIter>, text: &str) {
+        let none = glib::BoxedAnyObject::new(None::<Entry>);
+        self.store.insert_with_values(
+            parent,
+            None,
+            &[(NAME, &text), (ENABLED, &false), (ENTRY, &none)],
+        );
+    }
+
+    /// The visible rows, indented by depth, with unavailable ones in brackets.
+    #[cfg(test)]
+    pub fn rows(&self) -> Vec<String> {
+        let mut rows = Vec::new();
+        self.store.foreach(|_, path, iter| {
+            let mut parent = path.clone();
+            let is_visible =
+                parent.depth() == 1 || (parent.up() && self.view.row_expanded(&parent));
+            if is_visible {
+                let get = |column| self.store.value(iter, column as i32);
+                let name = get(NAME).get::<String>().unwrap();
+                let indent = "  ".repeat(path.depth() as usize - 1);
+                rows.push(if get(ENABLED).get().unwrap() {
+                    format!("{indent}{name}")
+                } else {
+                    format!("{indent}[{name}]")
+                });
+            }
+            false
+        });
+        rows
+    }
+
+    #[cfg(test)]
+    pub fn click(self: &Rc<Self>, file: &Path) {
+        let path = self.store.path(&self.find(file).unwrap()).unwrap();
+        let column = self.view.column(0).unwrap();
+        self.view.row_activated(&path, &column);
+    }
+
+    #[cfg(test)]
+    pub fn selected(&self) -> Option<PathBuf> {
+        let (_, iter) = self.view.selection().selected()?;
+        self.entry(&iter).map(|entry| entry.path)
+    }
+}
+
+fn entry(model: &gtk::TreeModel, iter: &gtk::TreeIter) -> Option<Entry> {
+    let object: glib::BoxedAnyObject = model.value(iter, ENTRY as i32).get().ok()?;
+    let entry = object.borrow::<Option<Entry>>();
+    entry.clone()
+}
+
+fn entry_at(model: &gtk::TreeModel, path: &gtk::TreePath) -> Option<Entry> {
+    entry(model, &model.iter(path)?)
+}

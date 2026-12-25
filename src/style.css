@@ -33,6 +33,8 @@ li:has(> input[type=checkbox]) { list-style: none; margin-left: -1.4em; }
 .markdown-alert-title { font-weight: bold; color: var(--link); }
 .message { margin-top: 30vh; text-align: center; color: var(--muted); }
 .message h1 { border: 0; }
+body:has(> .image) { max-width: none; padding: 1rem; }
+.image { text-align: center; }
 
 @media print {
   :root { color-scheme: light; }
@@ -41,4 +43,6 @@ li:has(> input[type=checkbox]) { list-style: none; margin-left: -1.4em; }
   pre { white-space: pre-wrap; border: 1px solid var(--line); }
   h1, h2, h3, h4, h5, h6 { break-after: avoid; }
   tr, img { break-inside: avoid; }
+  /* Fits on A4 and Letter. WebKit takes vh as 0 when printing. */
+  .image img { max-height: 235mm; }
 }

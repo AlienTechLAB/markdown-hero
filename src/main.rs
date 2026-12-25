@@ -1,4 +1,5 @@
 mod editor;
+mod files;
 mod pages;
 mod pdf;
 mod render;
@@ -6,18 +7,24 @@ mod source;
 mod webkit;
 
 use editor::Editor;
+use files::Files;
 use gtk::prelude::*;
 use gtk::{gio, glib};
 use pages::Pages;
 use source::LineEnding;
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use webkit::WebView;
 
 const APP_ID: &str = "local.MarkdownViewer";
 const APP_NAME: &str = "Markdown Viewer";
-const EXTENSIONS: [&str; 4] = ["md", "markdown", "mdown", "mkd"];
+/// The sizes offered in the zoom list, in percent.
+const ZOOM_LEVELS: [i32; 9] = [50, 75, 100, 125, 150, 200, 300, 400, 500];
+const SIDEBAR_WIDTH: i32 = 220;
+// Tabs in the side panel.
+const FILES_TAB: u32 = 0;
+const PAGES_TAB: u32 = 1;
 
 fn main() -> glib::ExitCode {
     let app = gtk::Application::new(Some(APP_ID), gio::ApplicationFlags::HANDLES_OPEN);
@@ -27,6 +34,7 @@ fn main() -> glib::ExitCode {
             ("win.save", &["<Ctrl>s"]),
             ("win.edit", &["<Ctrl>e"]),
             ("win.pages", &["F9"]),
+            ("win.sidebar", &["<Ctrl>b"]),
             ("win.print", &["<Ctrl>p"]),
             ("win.reload", &["<Ctrl>r", "F5"]),
             (
@@ -47,7 +55,7 @@ fn main() -> glib::ExitCode {
         for file in files {
             let viewer = Viewer::new(app);
             match file.path() {
-                Some(path) => viewer.open(&path),
+                Some(path) => viewer.open_any(&path),
                 None => viewer.show_error("Only local files can be opened."),
             }
         }
@@ -58,6 +66,8 @@ fn main() -> glib::ExitCode {
 struct Viewer {
     window: gtk::ApplicationWindow,
     header: gtk::HeaderBar,
+    sidebar: gtk::Notebook,
+    files: Rc<Files>,
     stack: gtk::Stack,
     web: WebView,
     pages: Rc<Pages>,
@@ -69,6 +79,10 @@ struct Viewer {
     edit: gio::SimpleAction,
     /// Whether the preview is shown as printed pages.
     paged: gio::SimpleAction,
+    show_sidebar: gio::SimpleAction,
+    /// The zoom level in percent.
+    zoom: gio::SimpleAction,
+    zoom_label: gtk::Label,
     /// Counts page layouts, to recognise outdated ones.
     layout: Cell<u32>,
     path: RefCell<Option<PathBuf>>,
@@ -81,8 +95,16 @@ struct Viewer {
 
 impl Viewer {
     fn new(app: &gtk::Application) -> Rc<Self> {
+        let show_sidebar = gtk::ToggleButton::new();
+        show_sidebar.set_image(Some(&gtk::Image::from_icon_name(
+            Some("sidebar-show-symbolic"),
+            gtk::IconSize::Button,
+        )));
+        show_sidebar.set_tooltip_text(Some("Show the side panel (Ctrl+B)"));
+        show_sidebar.set_action_name(Some("win.sidebar"));
+
         let open = gtk::Button::with_label("Open");
-        open.set_tooltip_text(Some("Open a file (Ctrl+O)"));
+        open.set_tooltip_text(Some("Open a file or a folder (Ctrl+O)"));
         open.set_action_name(Some("win.open"));
 
         let reload =
@@ -94,11 +116,30 @@ impl Viewer {
         edit.set_tooltip_text(Some("Switch between editing and preview (Ctrl+E)"));
         edit.set_action_name(Some("win.edit"));
 
-        let paged = gtk::ToggleButton::with_label("Pages");
+        let paged = gtk::ToggleButton::with_label("Page View");
         paged.set_tooltip_text(Some(
             "Show the preview as printed pages (F9)\nTurn off to click links and select text",
         ));
         paged.set_action_name(Some("win.pages"));
+
+        let levels = gio::Menu::new();
+        for level in ZOOM_LEVELS {
+            let item = gio::MenuItem::new(Some(&format!("{level}%")), None);
+            item.set_action_and_target_value(Some("win.zoom"), Some(&level.to_variant()));
+            levels.append_item(&item);
+        }
+        let zoom_label = gtk::Label::new(Some("100%"));
+        zoom_label.set_width_chars(5);
+        let zoom_content = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        zoom_content.add(&zoom_label);
+        zoom_content.add(&gtk::Image::from_icon_name(
+            Some("pan-down-symbolic"),
+            gtk::IconSize::Button,
+        ));
+        let zoom = gtk::MenuButton::new();
+        zoom.add(&zoom_content);
+        zoom.set_menu_model(Some(&levels));
+        zoom.set_tooltip_text(Some("Zoom (Ctrl+Plus, Ctrl+Minus, Ctrl+0)"));
 
         let save = gtk::Button::with_label("Save");
         save.set_tooltip_text(Some("Save (Ctrl+S)"));
@@ -116,6 +157,7 @@ impl Viewer {
         let header = gtk::HeaderBar::new();
         header.set_show_close_button(true);
         header.set_title(Some(APP_NAME));
+        header.pack_start(&show_sidebar);
         header.pack_start(&open);
         header.pack_start(&reload);
         header.pack_start(&edit);
@@ -123,23 +165,52 @@ impl Viewer {
         header.pack_end(&about);
         header.pack_end(&print);
         header.pack_end(&paged);
+        header.pack_end(&zoom);
 
         let web = WebView::new();
         let pages = Pages::new();
         let editor = Editor::new();
         let stack = gtk::Stack::new();
         stack.add(web.widget());
-        stack.add(pages.widget());
+        stack.add(pages.sheets());
         stack.add(editor.widget());
+
+        // The viewer does not exist yet, but it does once a file is picked.
+        let picked = Rc::new(RefCell::new(Weak::<Self>::new()));
+        let viewer = picked.clone();
+        let files = Files::new(move |path| {
+            let viewer = viewer.borrow().upgrade();
+            if let Some(viewer) = viewer {
+                viewer.open_picked(path);
+            }
+        });
+        let sidebar = gtk::Notebook::new();
+        sidebar.set_show_border(false);
+        for (widget, title) in [(files.widget(), "Files"), (pages.thumbnails(), "Pages")] {
+            sidebar.append_page(widget, Some(&gtk::Label::new(Some(title))));
+            sidebar.child_set_property(widget, "tab-expand", &true.to_value());
+        }
+        let paned = gtk::Paned::new(gtk::Orientation::Horizontal);
+        paned.pack1(&sidebar, false, false);
+        paned.pack2(&stack, true, false);
+        paned.set_position(SIDEBAR_WIDTH);
+        paned.show_all();
+        sidebar.set_current_page(Some(PAGES_TAB));
+        // Only shown once there is something in it.
+        sidebar.hide();
+        sidebar.set_no_show_all(true);
+
         let window = gtk::ApplicationWindow::new(app);
         window.set_default_size(1080, 1000);
         window.set_icon_name(Some("text-x-generic"));
         window.set_titlebar(Some(&header));
-        window.add(&stack);
+        window.add(&paned);
 
         let viewer = Rc::new(Self {
             window,
             header,
+            sidebar,
+            files,
             stack,
             web,
             pages,
@@ -149,17 +220,32 @@ impl Viewer {
             save: gio::SimpleAction::new("save", None),
             edit: gio::SimpleAction::new_stateful("edit", None, &false.to_variant()),
             paged: gio::SimpleAction::new_stateful("pages", None, &true.to_variant()),
+            show_sidebar: gio::SimpleAction::new_stateful("sidebar", None, &false.to_variant()),
+            zoom: gio::SimpleAction::new_stateful(
+                "zoom",
+                Some(glib::VariantTy::INT32),
+                &100i32.to_variant(),
+            ),
+            zoom_label,
             layout: Cell::new(0),
             path: RefCell::new(None),
             on_disk: RefCell::default(),
             line_ending: Cell::default(),
             stale: Cell::new(false),
         });
+        picked.replace(Rc::downgrade(&viewer));
         viewer.add_actions();
 
         let weak = Rc::downgrade(&viewer);
         viewer.web.connect_navigation(move |uri, clicked| {
             weak.upgrade().is_some_and(|v| v.navigate(uri, clicked))
+        });
+        let weak = Rc::downgrade(&viewer);
+        viewer.pages.connect_picked(move || {
+            // Thumbnails lead to a page, so show the pages.
+            if let Some(viewer) = weak.upgrade().filter(|v| v.paged.is_enabled()) {
+                viewer.set_paged(true);
+            }
         });
         let weak = Rc::downgrade(&viewer);
         viewer.web.connect_loaded(move || {
@@ -194,7 +280,10 @@ impl Viewer {
         });
 
         viewer.web.load_html(
-            &render::message("No document open", "Press Open to choose a Markdown file."),
+            &render::message(
+                "No document open",
+                "Press Open to choose a Markdown file or a folder.",
+            ),
             "about:blank",
         );
         viewer.window.show_all();
@@ -207,16 +296,28 @@ impl Viewer {
         self.save.set_enabled(false);
         self.edit.set_enabled(false);
         self.paged.set_enabled(false);
-        self.add_action(&self.print, Self::print);
-        self.add_action(&self.reload, Self::reload);
+        self.add_action(&self.print, |v| v.print());
+        self.add_action(&self.reload, |v| v.reload());
         self.add_action(&self.save, |v| {
             v.save();
         });
         self.add_action(&self.edit, |v| v.set_editing(!v.is_editing()));
         self.add_action(&self.paged, |v| v.set_paged(!v.is_paged()));
+        self.add_action(&self.show_sidebar, |v| {
+            v.set_sidebar(!is_on(&v.show_sidebar));
+        });
+        let weak = Rc::downgrade(self);
+        self.zoom.connect_activate(move |_, level| {
+            if let Some(viewer) = weak.upgrade()
+                && let Some(level) = level.and_then(|level| level.get::<i32>())
+            {
+                viewer.set_zoom(f64::from(level) / 100.0);
+            }
+        });
+        self.window.add_action(&self.zoom);
         for (name, run) in [
-            ("open", Self::choose_file as fn(&Self)),
-            ("about", Self::show_about),
+            ("open", Self::choose as fn(&Rc<Self>)),
+            ("about", |v| v.show_about()),
             ("zoom-in", |v| v.set_zoom((v.web.zoom() * 1.1).min(5.0))),
             ("zoom-out", |v| v.set_zoom((v.web.zoom() / 1.1).max(0.3))),
             ("zoom-reset", |v| v.set_zoom(1.0)),
@@ -226,7 +327,7 @@ impl Viewer {
         }
     }
 
-    fn add_action(self: &Rc<Self>, action: &gio::SimpleAction, run: fn(&Self)) {
+    fn add_action(self: &Rc<Self>, action: &gio::SimpleAction, run: fn(&Rc<Self>)) {
         let weak = Rc::downgrade(self);
         action.connect_activate(move |_, _| {
             if let Some(viewer) = weak.upgrade() {
@@ -236,21 +337,29 @@ impl Viewer {
         self.window.add_action(action);
     }
 
-    fn choose_file(&self) {
-        let dialog = gtk::FileChooserNative::new(
-            Some("Open Markdown File"),
+    /// Asks for a file or a folder to open.
+    fn choose(self: &Rc<Self>) {
+        // The native dialog can only offer one or the other.
+        let dialog = gtk::FileChooserDialog::new(
+            Some("Open File or Folder"),
             Some(&self.window),
             gtk::FileChooserAction::Open,
-            Some("Open"),
-            Some("Cancel"),
         );
-        let markdown = gtk::FileFilter::new();
-        markdown.set_name(Some("Markdown files"));
-        for extension in EXTENSIONS {
-            markdown.add_pattern(&format!("*.{extension}"));
-            markdown.add_pattern(&format!("*.{}", extension.to_uppercase()));
+        dialog.add_button("Cancel", gtk::ResponseType::Cancel);
+        dialog
+            .add_button("Open Folder", gtk::ResponseType::Apply)
+            .set_tooltip_text(Some("Open the selected folder, or else the one shown"));
+        dialog.add_button("Open", gtk::ResponseType::Accept);
+        dialog.set_default_response(gtk::ResponseType::Accept);
+
+        let supported = gtk::FileFilter::new();
+        supported.set_name(Some("Markdown files and images"));
+        let images = files::IMAGES.iter().map(|(extension, _)| *extension);
+        for extension in files::MARKDOWN.into_iter().chain(images) {
+            supported.add_pattern(&format!("*.{extension}"));
+            supported.add_pattern(&format!("*.{}", extension.to_uppercase()));
         }
-        dialog.add_filter(markdown);
+        dialog.add_filter(supported);
         let all = gtk::FileFilter::new();
         all.set_name(Some("All files"));
         all.add_pattern("*");
@@ -259,11 +368,56 @@ impl Viewer {
         if let Some(folder) = self.path.borrow().as_deref().and_then(Path::parent) {
             dialog.set_current_folder(folder);
         }
-        if dialog.run() == gtk::ResponseType::Accept
-            && let Some(path) = dialog.filename()
-        {
-            self.open(&path);
+        let response = dialog.run();
+        let selected = dialog.filename();
+        let folder = selected
+            .clone()
+            .filter(|path| path.is_dir())
+            .or_else(|| dialog.current_folder());
+        // SAFETY: the dialog was created above and is not used again.
+        unsafe { dialog.destroy() };
+        let choice = match response {
+            gtk::ResponseType::Accept => selected,
+            gtk::ResponseType::Apply => folder,
+            _ => None,
+        };
+        if let Some(path) = choice {
+            self.open_any(&path);
         }
+    }
+
+    fn open_any(&self, path: &Path) {
+        if path.is_dir() {
+            self.open_folder(path);
+        } else {
+            self.open(path);
+        }
+    }
+
+    fn open_folder(&self, folder: &Path) {
+        self.files.set_root(folder);
+        self.sidebar.set_current_page(Some(FILES_TAB));
+        self.set_sidebar(true);
+        self.files.focus();
+    }
+
+    /// Opens a file that was picked in the side panel.
+    fn open_picked(&self, path: &Path) {
+        if self.path.borrow().as_deref() != Some(path) {
+            self.open(path);
+        }
+        // The user may have kept the old file, or it may be the only one that
+        // could be read.
+        match self.path.borrow().as_deref() {
+            Some(path) => self.files.show(path),
+            None => self.files.unselect(),
+        }
+        self.files.focus();
+    }
+
+    fn set_sidebar(&self, shown: bool) {
+        self.show_sidebar.set_state(&shown.to_variant());
+        self.sidebar.set_visible(shown);
     }
 
     /// Opens a file in the preview, unless the user wants to keep unsaved
@@ -294,12 +448,21 @@ impl Viewer {
                 return false;
             }
         };
-        let decoded = source::decode(&bytes);
+        // Images are only shown, even if they are text like SVG.
+        let decoded = match files::image_type(path) {
+            Some(_) => None,
+            None => source::decode(&bytes),
+        };
         self.reload.set_enabled(true);
         self.edit.set_enabled(decoded.is_some());
         let (text, line_ending) = decoded.unwrap_or_default();
-        if self.path.replace(Some(path.to_owned())).as_deref() != Some(path) {
+        let previous = self.path.replace(Some(path.to_owned()));
+        if previous.as_deref() != Some(path) {
             self.pages.clear();
+            self.files.show(path);
+        }
+        if previous.is_none() {
+            self.set_sidebar(true);
         }
         self.on_disk.replace(bytes);
         self.line_ending.set(line_ending);
@@ -354,9 +517,14 @@ impl Viewer {
         self.show_preview();
     }
 
+    fn is_image(&self) -> bool {
+        let path = self.path.borrow();
+        path.as_deref().and_then(files::image_type).is_some()
+    }
+
     fn show_preview(&self) {
-        if self.is_paged() {
-            self.stack.set_visible_child(self.pages.widget());
+        if self.is_paged() && !self.is_image() {
+            self.stack.set_visible_child(self.pages.sheets());
             self.pages.focus();
         } else {
             self.stack.set_visible_child(self.web.widget());
@@ -408,7 +576,9 @@ impl Viewer {
         self.edit.set_state(&editing.to_variant());
         // Printing uses the preview, which may be out of date while editing.
         self.print.set_enabled(!editing);
-        self.paged.set_enabled(!editing);
+        self.paged.set_enabled(!editing && !self.is_image());
+        // While editing, the pages may be out of date too.
+        self.pages.thumbnails().set_sensitive(!editing);
         if editing {
             self.stack.set_visible_child(self.editor.widget());
             self.editor.focus();
@@ -422,15 +592,18 @@ impl Viewer {
     }
 
     fn render(&self) {
-        let text = if self.edit.is_enabled() {
-            self.editor.text()
-        } else {
-            String::from_utf8_lossy(&self.on_disk.borrow()).into_owned()
+        let path = self.path.borrow();
+        let Some(path) = path.as_deref() else {
+            return;
         };
-        if let Some(path) = self.path.borrow().as_ref() {
-            let uri = gio::File::for_path(path).uri();
-            self.web.load_html(&render::document(&text), &uri);
-        }
+        let html = if let Some(media_type) = files::image_type(path) {
+            render::image(&self.on_disk.borrow(), media_type)
+        } else if self.edit.is_enabled() {
+            render::document(&self.editor.text())
+        } else {
+            render::document(&String::from_utf8_lossy(&self.on_disk.borrow()))
+        };
+        self.web.load_html(&html, &gio::File::for_path(path).uri());
     }
 
     /// Shows in the title whether there are unsaved changes.
@@ -452,6 +625,9 @@ impl Viewer {
         self.web.set_zoom(level);
         self.pages.set_zoom(level);
         self.editor.set_zoom(level);
+        let percent = (level * 100.0).round() as i32;
+        self.zoom.set_state(&percent.to_variant());
+        self.zoom_label.set_text(&format!("{percent}%"));
     }
 
     /// Offers to save unsaved changes. Returns whether to go ahead with
@@ -544,7 +720,7 @@ impl Viewer {
         }
         if clicked {
             match gio::File::for_uri(target).path() {
-                Some(path) if is_markdown(&path) => {
+                Some(path) if files::is_markdown(&path) => {
                     // Opening may ask about unsaved changes, which has to wait
                     // until the web view has its answer.
                     let viewer = self.clone();
@@ -607,12 +783,6 @@ fn error_dialog(window: &gtk::ApplicationWindow, text: &str) {
     );
     dialog.connect_response(|dialog, _| dialog.close());
     dialog.show();
-}
-
-fn is_markdown(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| EXTENSIONS.contains(&e.to_lowercase().as_str()))
 }
 
 #[cfg(test)]
@@ -765,6 +935,18 @@ mod tests {
         run("zoom-in");
         settle();
         assert_eq!(viewer.pages.state().1, Some(15));
+        // Thumbnails follow the width of their panel, within limits.
+        let before = viewer.pages.state();
+        let resize = |width| {
+            let paned = viewer.window.child().unwrap();
+            paned.downcast::<gtk::Paned>().unwrap().set_position(width);
+            settle();
+            viewer.pages.thumbnail_width()
+        };
+        assert!((60..150).contains(&resize(10)));
+        assert_eq!(resize(600), 400);
+        assert_eq!(resize(276), 260);
+        assert_eq!(viewer.pages.state(), before);
         screenshot(&viewer, "pages");
         run("zoom-reset");
         run("pages");
@@ -772,7 +954,26 @@ mod tests {
             viewer.stack.visible_child().as_ref(),
             Some(viewer.web.widget())
         );
-        run("pages");
+        // Picking a thumbnail goes back to the pages.
+        viewer.pages.click(3);
+        settle();
+        assert!(viewer.is_paged());
+        assert_eq!(viewer.pages.state().1, Some(3));
+
+        // The zoom list.
+        let zoom = |level: i32| {
+            viewer.zoom.activate(Some(&level.to_variant()));
+            settle();
+            viewer.zoom_label.text().to_string()
+        };
+        assert_eq!(zoom(50), "50%");
+        assert!((viewer.web.zoom() - 0.5).abs() < 0.001);
+        assert_eq!(viewer.pages.state().1, Some(3));
+        screenshot(&viewer, "small");
+        run("zoom-in");
+        assert_eq!(viewer.zoom_label.text(), "55%");
+        assert_eq!(zoom(100), "100%");
+
         // Another file starts at the top.
         let other = folder.join("other.md");
         std::fs::write(&other, "# Short").unwrap();
@@ -791,14 +992,97 @@ mod tests {
         assert_eq!(viewer.pages.state().1, Some(count - 2));
         screenshot(&viewer, "long");
 
+        // The folder tree.
+        let tree = folder.join("tree");
+        std::fs::create_dir_all(tree.join("Sub/deep")).unwrap();
+        std::fs::create_dir_all(tree.join("empty")).unwrap();
+        for name in ["b.md", "A.MD", "notes.txt", ".hidden.md", "Sub/deep/c.md"] {
+            std::fs::write(tree.join(name), format!("# {name}")).unwrap();
+        }
+        let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='300' height='200'>\
+                   <circle cx='150' cy='100' r='90' fill='teal'/></svg>";
+        std::fs::write(tree.join("pic.svg"), svg).unwrap();
+        viewer.open_any(&tree);
+        settle();
+        assert!(viewer.sidebar.is_visible());
+        assert_eq!(viewer.sidebar.current_page(), Some(FILES_TAB));
+        let names = ["empty", "Sub", "A.MD", "b.md", "[notes.txt]", "pic.svg"];
+        assert_eq!(viewer.files.rows(), names);
+        let opened = || viewer.path.borrow().clone().unwrap();
+        viewer.files.click(&tree.join("b.md"));
+        settle();
+        assert_eq!(opened(), tree.join("b.md"));
+        // Other files do nothing, and folders expand and collapse.
+        viewer.files.click(&tree.join("notes.txt"));
+        assert_eq!(opened(), tree.join("b.md"));
+        assert_eq!(viewer.files.selected(), Some(tree.join("b.md")));
+        viewer.files.click(&tree.join("empty"));
+        assert_eq!(viewer.files.rows()[..2], ["empty", "  [Empty folder]"]);
+        viewer.files.click(&tree.join("empty"));
+        assert_eq!(viewer.files.rows(), names);
+        viewer.files.click(&tree.join("Sub/deep/c.md"));
+        settle();
+        assert_eq!(opened(), tree.join("Sub/deep/c.md"));
+        assert_eq!(viewer.files.selected(), Some(opened()));
+        assert_eq!(
+            viewer.files.rows()[..4],
+            ["empty", "Sub", "  deep", "    c.md"]
+        );
+        // Changes by other programs show up without disturbing the rest.
+        std::fs::write(tree.join("Sub/new.md"), "").unwrap();
+        std::fs::remove_file(tree.join("A.MD")).unwrap();
+        settle();
+        settle();
+        assert_eq!(
+            viewer.files.rows(),
+            [
+                "empty",
+                "Sub",
+                "  deep",
+                "    c.md",
+                "  new.md",
+                "b.md",
+                "[notes.txt]",
+                "pic.svg"
+            ]
+        );
+        assert_eq!(viewer.files.selected(), Some(opened()));
+        // Unsaved changes can be kept, which also keeps the selection.
+        run("edit");
+        append("more");
+        let asked = answer(gtk::ResponseType::Cancel);
+        viewer.files.click(&tree.join("b.md"));
+        assert!(asked.get() && viewer.is_editing());
+        assert_eq!(viewer.files.selected(), Some(tree.join("Sub/deep/c.md")));
+        screenshot(&viewer, "files");
+        let asked = answer(gtk::ResponseType::No);
+        viewer.files.click(&tree.join("pic.svg"));
+        settle();
+        assert!(asked.get() && !viewer.edit.is_enabled() && !viewer.paged.is_enabled());
+        assert_eq!(
+            viewer.stack.visible_child().as_ref(),
+            Some(viewer.web.widget())
+        );
+        settle();
+        assert_eq!(viewer.pages.state().0, 1);
+        assert!(!viewer.pages.is_blank(0));
+        screenshot(&viewer, "image");
+        viewer.open(&path);
+        settle();
+        assert!(viewer.is_paged() && viewer.edit.is_enabled());
+
         // Files that cannot be saved faithfully are only shown.
         std::fs::write(&path, b"caf\xe9").unwrap();
         run("edit");
         run("reload");
         assert!(!viewer.is_editing() && !viewer.edit.is_enabled());
 
+        // Closing the window frees everything, even with pages on their way.
         run("close");
+        let gone = Rc::downgrade(&viewer);
+        drop(viewer);
         settle();
+        assert!(gone.upgrade().is_none());
         std::fs::remove_dir_all(&folder).unwrap();
     }
 }
