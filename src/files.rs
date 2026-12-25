@@ -1,6 +1,7 @@
 //! A tree of the files in a folder. Folders are read when they are expanded,
 //! and then watched for changes.
 
+use gtk::glib::translate::*;
 use gtk::prelude::*;
 use gtk::{gio, glib, pango};
 use std::cell::RefCell;
@@ -252,8 +253,17 @@ impl Files {
     ) -> impl Iterator<Item = gtk::TreeIter> + use<> {
         let store = self.store.clone();
         std::iter::successors(store.iter_children(parent), move |iter| {
-            let next = *iter;
-            store.iter_next(&next).then_some(next)
+            let mut next = *iter;
+            // The binding's iter_next changes `next` through a shared
+            // reference, which optimised builds assume cannot happen.
+            // SAFETY: `next` is a valid row of this store, and mutable.
+            let found = unsafe {
+                gtk::ffi::gtk_tree_model_iter_next(
+                    store.upcast_ref::<gtk::TreeModel>().to_glib_none().0,
+                    next.to_glib_none_mut().0,
+                )
+            };
+            (found != glib::ffi::GFALSE).then_some(next)
         })
     }
 
