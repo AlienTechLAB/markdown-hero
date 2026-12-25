@@ -25,6 +25,9 @@ const ZOOM_LEVELS: [i32; 9] = [50, 75, 100, 125, 150, 200, 300, 400, 500];
 /// The largest text file to open, in bytes. Laying out more takes too long.
 const MAX_TEXT_SIZE: usize = 5_000_000;
 const SIDEBAR_WIDTH: i32 = 220;
+/// The answer of the button that opens a folder. GTK handles its own accepting
+/// answers, such as Apply, by going into the selected folder instead.
+const OPEN_FOLDER: gtk::ResponseType = gtk::ResponseType::Other(1);
 // Tabs in the side panel.
 const FILES_TAB: u32 = 0;
 const PAGES_TAB: u32 = 1;
@@ -350,7 +353,7 @@ impl Viewer {
         );
         dialog.add_button("Cancel", gtk::ResponseType::Cancel);
         dialog
-            .add_button("Open Folder", gtk::ResponseType::Apply)
+            .add_button("Open Folder", OPEN_FOLDER)
             .set_tooltip_text(Some("Open the selected folder, or else the one shown"));
         dialog.add_button("Open", gtk::ResponseType::Accept);
         dialog.set_default_response(gtk::ResponseType::Accept);
@@ -380,6 +383,18 @@ impl Viewer {
         if let Some(folder) = self.path.borrow().as_deref().and_then(Path::parent) {
             dialog.set_current_folder(folder);
         }
+        // GTK selects the first item of every folder it shows. Undo that, so
+        // that Open Folder does not take it for the user's choice.
+        let is_new = Rc::new(Cell::new(false));
+        let entered = is_new.clone();
+        dialog.connect_current_folder_changed(move |_| entered.set(true));
+        dialog.connect_selection_changed(move |dialog| {
+            if is_new.get() && dialog.filename().is_some() {
+                is_new.set(false);
+                let dialog = dialog.clone();
+                glib::idle_add_local_once(move || dialog.unselect_all());
+            }
+        });
         let response = dialog.run();
         let selected = dialog.filename();
         let folder = selected
@@ -390,7 +405,7 @@ impl Viewer {
         unsafe { dialog.destroy() };
         let choice = match response {
             gtk::ResponseType::Accept => selected,
-            gtk::ResponseType::Apply => folder,
+            OPEN_FOLDER => folder,
             _ => None,
         };
         if let Some(path) = choice {
@@ -855,6 +870,15 @@ mod tests {
         }
     }
 
+    /// Waits for the pages to be laid out, which takes longer on a busy computer.
+    fn wait_for_pages(viewer: &Viewer, is_done: impl Fn(usize) -> bool) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !is_done(viewer.pages.state().0) && std::time::Instant::now() < until {
+            settle();
+        }
+        settle();
+    }
+
     /// Saves a picture of the window, if `SCREENSHOTS` names a folder for it.
     fn screenshot(window: &(impl IsA<gtk::Window> + IsA<gtk::Widget>), name: &str) {
         let Some(folder) = std::env::var_os("SCREENSHOTS") else {
@@ -888,6 +912,37 @@ mod tests {
             glib::ControlFlow::Continue
         });
         result
+    }
+
+    /// Goes to a folder in the next file dialog, selects one of its items if
+    /// asked to, and presses Open Folder.
+    fn press_open_folder(folder: PathBuf, selected: Option<PathBuf>) {
+        let steps = Cell::new(0);
+        glib::timeout_add_local(std::time::Duration::from_millis(700), move || {
+            let dialog = gtk::Window::list_toplevels()
+                .into_iter()
+                .find_map(|window| window.downcast::<gtk::FileChooserDialog>().ok());
+            let Some(dialog) = dialog else {
+                return glib::ControlFlow::Break;
+            };
+            match steps.replace(steps.get() + 1) {
+                0 => {
+                    dialog.set_current_folder(&folder);
+                }
+                1 => {
+                    if let Some(path) = &selected {
+                        dialog.select_filename(path);
+                    }
+                }
+                2 => {
+                    let button = dialog.widget_for_response(OPEN_FOLDER).unwrap();
+                    button.downcast::<gtk::Button>().unwrap().clicked();
+                }
+                // The button did not work.
+                _ => dialog.response(gtk::ResponseType::Cancel),
+            }
+            glib::ControlFlow::Continue
+        });
     }
 
     #[test]
@@ -986,6 +1041,7 @@ mod tests {
         run("reload");
         settle();
         settle();
+        wait_for_pages(&viewer, |count| count > 1);
         let (count, selected, y) = viewer.pages.state();
         assert!(count > 20 && selected == Some(0) && y == 0.0, "{count} {y}");
         viewer.pages.click(count as i32 - 1);
@@ -1046,12 +1102,14 @@ mod tests {
         viewer.open(&other);
         settle();
         settle();
+        wait_for_pages(&viewer, |count| count == 1);
         assert_eq!(viewer.pages.state(), (1, Some(0), 0.0));
         std::fs::write(&path, section.repeat(4)).unwrap();
         viewer.open(&path);
         settle();
         settle();
         settle();
+        wait_for_pages(&viewer, |count| count > 1);
         let count = viewer.pages.state().0 as i32;
         viewer.pages.click(count - 2);
         settle();
@@ -1077,6 +1135,21 @@ mod tests {
         settle();
         assert!(viewer.sidebar.is_visible());
         assert_eq!(viewer.sidebar.current_page(), Some(FILES_TAB));
+
+        // Open Folder opens the selected folder, or else the one shown.
+        let root = || viewer.files.root().unwrap();
+        for selected in [Some(tree.join("Sub")), None] {
+            let expected = selected.as_ref().unwrap_or(&tree).clone();
+            viewer.set_sidebar(false);
+            press_open_folder(tree.clone(), selected);
+            run("open");
+            // Twice, so that the helper notices that the dialog is gone.
+            settle();
+            settle();
+            assert_eq!(root(), expected);
+            assert!(viewer.sidebar.is_visible());
+            assert_eq!(viewer.sidebar.current_page(), Some(FILES_TAB));
+        }
         let names = [
             "empty",
             "Sub",
@@ -1146,6 +1219,7 @@ mod tests {
             Some(viewer.web.widget())
         );
         settle();
+        wait_for_pages(&viewer, |count| count == 1);
         assert_eq!(viewer.pages.state().0, 1);
         assert!(!viewer.pages.is_blank(0));
         screenshot(&viewer.window, "image");
@@ -1155,6 +1229,7 @@ mod tests {
         settle();
         settle();
         assert!(viewer.is_paged() && viewer.edit.is_enabled());
+        wait_for_pages(&viewer, |count| count == 1);
         assert!(!viewer.pages.is_blank(0));
         for dark in [false, true] {
             let html = highlight::html(script, &opened(), dark);

@@ -450,6 +450,11 @@ impl Files {
     }
 
     #[cfg(test)]
+    pub fn root(&self) -> Option<PathBuf> {
+        self.root.borrow().clone()
+    }
+
+    #[cfg(test)]
     pub fn selected(&self) -> Option<PathBuf> {
         let (_, iter) = self.view.selection().selected()?;
         self.entry(&iter).map(|entry| entry.path)
