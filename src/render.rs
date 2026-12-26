@@ -12,6 +12,12 @@ const CSS: &str = include_str!("style.css");
 ///
 /// Also returns the links, to find them on the printed pages.
 pub fn document(markdown: &str) -> (String, Links) {
+    let (html, links) = links::mark(&markdown_to_html(markdown, &options()));
+    (page(&html), links)
+}
+
+/// The kind of Markdown that the viewer understands.
+pub fn options() -> Options<'static> {
     let mut options = Options::default();
     options.extension.table = true;
     options.extension.strikethrough = true;
@@ -22,8 +28,13 @@ pub fn document(markdown: &str) -> (String, Links) {
     options.extension.header_id_prefix = Some(String::new());
     options.extension.front_matter_delimiter = Some("---".into());
     options.render.r#unsafe = true;
-    let (html, links) = links::mark(&markdown_to_html(markdown, &options));
-    (page(&html), links)
+    options
+}
+
+/// A page to edit, see formatted.rs. It looks like a sheet of paper.
+pub fn editable(html: &str, id: u32) -> String {
+    let body = format!("<body class=\"sheet\" data-document=\"{id}\">");
+    page(html).replacen("<body>", &body, 1)
 }
 
 /// A page holding a text file, given as HTML in light and in dark colours.

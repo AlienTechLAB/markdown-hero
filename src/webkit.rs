@@ -4,6 +4,7 @@
 //! building does not require the libwebkit2gtk-4.1-dev package.
 
 use crate::find::{Found, MAX_MATCHES, Query, Step};
+use crate::find_files::Hit;
 use gtk::gio;
 use gtk::glib::{self, translate::*};
 use gtk::prelude::*;
@@ -68,6 +69,8 @@ unsafe extern "C" {
 )]
 unsafe extern "C" {
     fn jsc_value_to_double(value: *mut c_void) -> f64;
+    fn jsc_value_to_string(value: *mut c_void) -> *mut c_char;
+    fn jsc_value_is_string(value: *mut c_void) -> glib::ffi::gboolean;
 }
 
 // WebKitPolicyDecisionType and WebKitNavigationType values.
@@ -200,7 +203,7 @@ impl WebView {
         self.execute(c"SelectAll");
     }
 
-    fn execute(&self, command: &CStr) {
+    pub fn execute(&self, command: &CStr) {
         // SAFETY: the view is live, and the command is copied.
         unsafe { webkit_web_view_execute_editing_command(self.ptr(), command.as_ptr()) };
     }
@@ -208,24 +211,63 @@ impl WebView {
     /// Highlights what was found, and scrolls to the match that `step` leads
     /// to. Calls `done` a little later.
     pub fn find(&self, query: &Query, step: Step, done: impl FnOnce(Found) + 'static) {
+        self.run_find(query, step, "null", move |found| {
+            done(found.unwrap_or_default());
+        });
+    }
+
+    /// Goes to a match that was found in the file. Gives `None` if it is not in
+    /// the page.
+    pub fn find_hit(&self, query: &Query, hit: &Hit, done: impl FnOnce(Option<Found>) + 'static) {
+        let hit = format!(
+            "{{ before: {}, after: {}, position: {}, score: {} }}",
+            quote(&hit.context.0),
+            quote(&hit.context.1),
+            hit.position,
+            hit.required_score()
+        );
+        self.run_find(query, Step::Here, &hit, done);
+    }
+
+    fn run_find(
+        &self,
+        query: &Query,
+        step: Step,
+        hit: &str,
+        done: impl FnOnce(Option<Found>) + 'static,
+    ) {
         let (pattern, flags) = query.script();
-        // The pattern comes last, as it may contain the other names.
+        // What the user typed is quoted, so it cannot contain these names.
         let script = FIND
             .replace("STEP", &format!("{step:?}"))
             .replace("LIMIT", &MAX_MATCHES.to_string())
             .replace("FLAGS", &quote(flags))
-            .replace("PATTERN", &quote(&pattern));
+            .replace("PATTERN", &quote(&pattern))
+            .replace("HIT", hit);
         evaluate(&self.widget, &script, move |result| {
-            let result = result.unwrap_or_default() as usize;
-            done(Found {
-                count: result >> 20,
-                current: (result & 0xf_ffff).checked_sub(1),
-            });
+            let result = result.filter(|result| *result >= 0.0);
+            done(result.map(|result| {
+                let result = result as usize;
+                Found {
+                    count: result >> 20,
+                    current: (result & 0xf_ffff).checked_sub(1),
+                }
+            }));
         });
     }
 
     pub fn clear_found(&self) {
         let script = "delete document.documentElement.dataset.found; CSS.highlights.clear();";
+        evaluate(&self.widget, script, |_| ());
+    }
+
+    /// Runs a script that returns a text, if it can.
+    pub fn read(&self, script: &str, done: impl FnOnce(Option<String>) + 'static) {
+        evaluate_text(&self.widget, script, done);
+    }
+
+    /// Runs a script for what it does.
+    pub fn run(&self, script: &str) {
         evaluate(&self.widget, script, |_| ());
     }
 
@@ -430,7 +472,35 @@ impl WebView {
 /// Runs a script of the viewer's own, and calls `done` with the number it
 /// returns, if any.
 fn evaluate(widget: &gtk::Widget, script: &str, done: impl FnOnce(Option<f64>) + 'static) {
-    type Done = Box<dyn FnOnce(Option<f64>)>;
+    evaluate_any(widget, script, |value| {
+        // SAFETY: the value is a live JSCValue.
+        let number = value.map(|value| unsafe { jsc_value_to_double(value.as_ptr().cast()) });
+        done(number.filter(|number| number.is_finite()));
+    });
+}
+
+/// The same for a text.
+fn evaluate_text(widget: &gtk::Widget, script: &str, done: impl FnOnce(Option<String>) + 'static) {
+    evaluate_any(widget, script, |value| {
+        done(value.and_then(|value| {
+            let value: *mut c_void = value.as_ptr().cast();
+            // SAFETY: the value is a live JSCValue, and the text is a copy.
+            unsafe {
+                if jsc_value_is_string(value) == glib::ffi::GFALSE {
+                    return None;
+                }
+                from_glib_full(jsc_value_to_string(value))
+            }
+        }));
+    });
+}
+
+fn evaluate_any(
+    widget: &gtk::Widget,
+    script: &str,
+    done: impl FnOnce(Option<glib::Object>) + 'static,
+) {
+    type Done = Box<dyn FnOnce(Option<glib::Object>)>;
 
     unsafe extern "C" fn finish(
         view: *mut glib::gobject_ffi::GObject,
@@ -446,13 +516,7 @@ fn evaluate(widget: &gtk::Widget, script: &str, done: impl FnOnce(Option<f64>) +
                 result,
                 std::ptr::null_mut(),
             );
-            let number = if value.is_null() {
-                None
-            } else {
-                let value: glib::Object = from_glib_full(value);
-                Some(jsc_value_to_double(value.as_ptr().cast()))
-            };
-            done(number.filter(|number| number.is_finite()));
+            done(from_glib_full(value));
         }
     }
 
@@ -532,6 +596,28 @@ const FIND: &str = r#"
     });
     at = first < 0 ? [0, 0] : [starts[first], starts[first]];
   }
+  // This follows `find_files::nearest`.
+  const hit = HIT;
+  if (hit) {
+    const letters = text => text.replace(/[^\p{L}\p{N}]+/gu, "").toLowerCase();
+    const same = (a, b) => {
+      let count = 0;
+      while (count < a.length && count < b.length && a[count] === b[count]) count++;
+      return count;
+    };
+    const reverse = text => [...text].reverse();
+    const scores = matches.map(([start, end]) =>
+      same(reverse(letters(text.slice(Math.max(start - 200, 0), start))), reverse(hit.before))
+      + same([...letters(text.slice(end, end + 200))], [...hit.after]));
+    const best = scores.reduce((a, b) => Math.max(a, b), -1);
+    if (best < hit.score) return -1;
+    const distance = index => Math.abs(index - hit.position * matches.length);
+    let nearest = scores.indexOf(best);
+    scores.forEach((score, index) => {
+      if (score === best && distance(index) < distance(nearest)) nearest = index;
+    });
+    at = matches[nearest];
+  }
   let current = {
     Stay: () => matches.findIndex(m => m[0] === at[0] && m[1] === at[1]),
     Here: () => Math.max(matches.findIndex(m => m[0] >= at[0]), 0),
@@ -564,7 +650,7 @@ const FIND: &str = r#"
 "#;
 
 /// Quotes a text for JavaScript.
-fn quote(text: &str) -> String {
+pub fn quote(text: &str) -> String {
     let mut quoted = String::from("\"");
     for unit in text.encode_utf16() {
         quoted += &format!("\\u{unit:04x}");

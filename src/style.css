@@ -43,6 +43,21 @@ body:has(> .source) { max-width: none; padding: 1rem; }
   .source .dark { display: block; }
 }
 
+/* Editing the formatted text, on paper like in Page View. */
+html:has(> .sheet) { color-scheme: light; background: #cbc7c3; }
+.sheet {
+  --fg: #1f2328; --muted: #59636e; --bg: #ffffff;
+  --code: #f3f4f6; --line: #d1d9e0; --link: #0a5fc4;
+  max-width: none; box-sizing: border-box; width: 210mm; min-height: 297mm;
+  margin: 24px auto; padding: 18mm; font-size: 11pt; outline: none;
+  box-shadow: 0 0 0 1px #00000059; white-space: normal; -webkit-nbsp-mode: space;
+}
+.sheet > :first-child > :first-child { margin-top: 0; }
+.sheet > [contenteditable=false] { opacity: .6; cursor: not-allowed; }
+.sheet a { cursor: text; }
+/* This is how WebKit inserts code. */
+.sheet span[style*=monospace] { background: var(--code); border-radius: 5px; padding: .15em .35em; }
+
 /* What the find bar found, see webkit.rs. Not on paper. */
 @media screen {
   ::highlight(found) { color: #000000; background: #ffe08a; }

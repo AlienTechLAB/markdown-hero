@@ -1,6 +1,7 @@
 //! Shows a document as sheets of paper, and as a list of thumbnails.
 
 use crate::find::{self, Found, Query, Step};
+use crate::find_files::{self, Hit};
 use crate::links::Links;
 use crate::pdf::{Page, Rectangle, Style};
 use crate::selection::{Point, Selection};
@@ -295,6 +296,16 @@ impl Pages {
         self.found.set(found);
         self.redraw();
         found
+    }
+
+    /// Goes to a match that was found in the file. Returns `None` if it is not
+    /// on the pages.
+    pub fn find_hit(&self, query: &Query, hit: &Hit) -> Option<Found> {
+        let characters = self.characters();
+        let matches = query.find(&characters.text);
+        let index = find_files::nearest(&characters.text, &matches, hit)?;
+        self.found_at.replace(Some(matches[index].clone()));
+        Some(self.find(query, Step::Here))
     }
 
     pub fn clear_found(&self) {
@@ -821,6 +832,13 @@ impl Pages {
             extent
         });
         extents.collect()
+    }
+
+    /// How far down the document that is, as a fraction.
+    pub fn position(&self) -> Option<f64> {
+        let (index, y) = self.place()?;
+        let count = self.pages.borrow().len();
+        (count > 0).then(|| ((index as f64 + y) / count as f64).max(0.0))
     }
 
     /// The place at the top of the window, or the one about to be there.

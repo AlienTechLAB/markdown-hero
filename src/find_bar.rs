@@ -172,15 +172,15 @@ impl FindBar {
         let modifiers = event.state()
             & (Modifiers::SHIFT_MASK | Modifiers::CONTROL_MASK | Modifiers::MOD1_MASK);
         let key = event.keyval().to_lower();
-        if modifiers == Modifiers::MOD1_MASK {
-            let option = match key.to_unicode() {
-                Some('c') => &self.match_case,
-                Some('w') => &self.whole_word,
-                Some('r') => &self.is_regex,
-                Some('p') if self.is_replacing() => &self.preserve_case,
-                _ => return false,
-            };
-            option.set_active(!option.is_active());
+        let mut options = vec![
+            ('c', &self.match_case),
+            ('w', &self.whole_word),
+            ('r', &self.is_regex),
+        ];
+        if self.is_replacing() {
+            options.push(('p', &self.preserve_case));
+        }
+        if press_option(event, &options) {
             return true;
         }
         let is_enter = matches!(
@@ -226,6 +226,15 @@ impl FindBar {
             self.entry.set_text(text);
         }
         self.focus();
+    }
+
+    /// Shows the bar with a search from elsewhere, and leaves the focus there.
+    pub fn show_search(&self, text: &str, options: Options) {
+        self.grid.show();
+        self.match_case.set_active(options.match_case);
+        self.whole_word.set_active(options.whole_word);
+        self.is_regex.set_active(options.is_regex);
+        self.entry.set_text(text);
     }
 
     pub fn close(&self) {
@@ -341,8 +350,24 @@ impl FindBar {
     }
 }
 
+/// Handles Alt and the letter of an option. Returns whether it was one.
+pub fn press_option(event: &gdk::EventKey, options: &[(char, &gtk::ToggleButton)]) -> bool {
+    use gdk::ModifierType as Modifiers;
+    let modifiers =
+        event.state() & (Modifiers::SHIFT_MASK | Modifiers::CONTROL_MASK | Modifiers::MOD1_MASK);
+    let letter = event.keyval().to_lower().to_unicode();
+    let option = options.iter().find(|(key, _)| Some(*key) == letter);
+    match option.filter(|_| modifiers == Modifiers::MOD1_MASK) {
+        Some((_, option)) => {
+            option.set_active(!option.is_active());
+            true
+        }
+        None => false,
+    }
+}
+
 /// A button for an option, with a label in Pango markup.
-fn option(markup: &str, tooltip: &str) -> gtk::ToggleButton {
+pub fn option(markup: &str, tooltip: &str) -> gtk::ToggleButton {
     let label = gtk::Label::new(None);
     label.set_markup(markup);
     let button = gtk::ToggleButton::new();
@@ -352,7 +377,7 @@ fn option(markup: &str, tooltip: &str) -> gtk::ToggleButton {
 }
 
 /// Buttons that look like one.
-fn linked(buttons: &[&dyn AsRef<gtk::Widget>]) -> gtk::Box {
+pub fn linked(buttons: &[&dyn AsRef<gtk::Widget>]) -> gtk::Box {
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     row.style_context().add_class("linked");
     for button in buttons {

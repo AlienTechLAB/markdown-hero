@@ -449,7 +449,6 @@ impl Files {
         self.view.row_activated(&path, &column);
     }
 
-    #[cfg(test)]
     pub fn root(&self) -> Option<PathBuf> {
         self.root.borrow().clone()
     }

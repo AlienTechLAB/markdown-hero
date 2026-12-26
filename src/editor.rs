@@ -125,6 +125,13 @@ impl Editor {
         text.map_or_else(String::new, Into::into)
     }
 
+    /// Selects a range of characters.
+    pub fn select(&self, range: &Range<usize>) {
+        let start = self.buffer.iter_at_offset(range.start as i32);
+        let end = self.buffer.iter_at_offset(range.end as i32);
+        self.buffer.select_range(&start, &end);
+    }
+
     /// Highlights what was found, and selects the match that `step` leads to.
     pub fn find(&self, query: &Query, step: Step) -> Found {
         self.clear_found();
@@ -212,6 +219,27 @@ impl Editor {
         self.buffer.insert(&mut start, new);
         self.buffer.end_user_action();
         self.buffer.place_cursor(&start);
+    }
+
+    /// Changes the text to a new one, which can be undone.
+    pub fn change(&self, new: &str) {
+        let old = self.text();
+        if old == new {
+            return;
+        }
+        // Leave alone what is the same at both ends.
+        let same = |(a, b): &(char, char)| a == b;
+        let start = old.chars().zip(new.chars()).take_while(same).count();
+        let (old_length, new_length) = (old.chars().count(), new.chars().count());
+        let most = old_length.min(new_length) - start;
+        let ends = old.chars().rev().zip(new.chars().rev());
+        let end = ends.take(most).take_while(same).count();
+        let middle: String = new
+            .chars()
+            .skip(start)
+            .take(new_length - start - end)
+            .collect();
+        self.replace_range(&(start..old_length - end), &middle);
     }
 
     /// Replaces the document, which cannot be undone, and marks it unmodified.

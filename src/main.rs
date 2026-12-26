@@ -2,12 +2,16 @@ mod editor;
 mod files;
 mod find;
 mod find_bar;
+mod find_files;
+mod format_bar;
+mod formatted;
 mod highlight;
 mod history;
 mod links;
 mod pages;
 mod pdf;
 mod render;
+mod search_panel;
 mod selection;
 mod source;
 mod webkit;
@@ -16,11 +20,14 @@ use editor::Editor;
 use files::Files;
 use find::{Query, Step};
 use find_bar::{FindBar, Request};
+use find_files::Hit;
+use format_bar::{Format, FormatBar};
 use gtk::prelude::*;
 use gtk::{gdk_pixbuf, gio, glib};
 use history::{Direction, Entry, History};
 use links::Links;
 use pages::Pages;
+use search_panel::SearchPanel;
 use source::LineEnding;
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
@@ -40,6 +47,7 @@ const OPEN_FOLDER: gtk::ResponseType = gtk::ResponseType::Other(1);
 // Tabs in the side panel.
 const FILES_TAB: u32 = 0;
 const PAGES_TAB: u32 = 1;
+const SEARCH_TAB: u32 = 2;
 
 fn main() -> glib::ExitCode {
     let app = gtk::Application::new(Some(APP_ID), gio::ApplicationFlags::HANDLES_OPEN);
@@ -55,8 +63,10 @@ fn main() -> glib::ExitCode {
             ("win.find", &["<Ctrl>f"]),
             ("win.replace", &["<Ctrl>h"]),
             ("win.find-next", &["F3"]),
+            ("win.find-in-files", &["<Ctrl><Shift>f"]),
             ("win.find-previous", &["<Shift>F3"]),
             ("win.edit", &["<Ctrl>e"]),
+            ("win.source", &["<Ctrl><Shift>e"]),
             ("win.pages", &["F9"]),
             ("win.sidebar", &["<Ctrl>b"]),
             ("win.print", &["<Ctrl>p"]),
@@ -91,15 +101,30 @@ fn main() -> glib::ExitCode {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum View {
     Editor,
+    /// Editing the formatted text in the web view.
+    Formatted,
     Pages,
     Web,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Mode {
+    Preview,
+    /// Editing the formatted text.
+    Formatted,
+    /// Editing the text of the file.
+    Source,
+}
+
 struct Viewer {
+    this: Weak<Self>,
     window: gtk::ApplicationWindow,
     header: gtk::HeaderBar,
     sidebar: gtk::Notebook,
     files: Rc<Files>,
+    search_panel: Rc<SearchPanel>,
+    /// A match in the file to go to once the pages have been laid out.
+    waiting_hit: RefCell<Option<Hit>>,
     stack: gtk::Stack,
     web: Rc<WebView>,
     pages: Rc<Pages>,
@@ -118,7 +143,17 @@ struct Viewer {
     print: gio::SimpleAction,
     reload: gio::SimpleAction,
     save: gio::SimpleAction,
-    /// Whether the editor is shown instead of the preview.
+    mode: Cell<Mode>,
+    format_bar: Rc<FormatBar>,
+    /// The document as it was when editing the formatted text began.
+    formatted: RefCell<Option<formatted::Document>>,
+    /// Whether that can be edited already.
+    is_formatted_ready: Cell<bool>,
+    /// Whether to look for changes to the formatted text shortly.
+    is_sync_due: Cell<bool>,
+    /// Edits the text of the file, rather than the formatted text.
+    source: gio::SimpleAction,
+    /// Edits the document in the way that suits it best.
     edit: gio::SimpleAction,
     /// Whether the preview is shown as printed pages.
     paged: gio::SimpleAction,
@@ -231,9 +266,30 @@ impl Viewer {
                 viewer.open_picked(path);
             }
         });
+        let (viewer, other) = (created.clone(), created.clone());
+        let search_panel = SearchPanel::new(
+            move |path, hit| {
+                let viewer = viewer.borrow().upgrade();
+                if let Some(viewer) = viewer {
+                    viewer.open_hit(path, hit);
+                }
+            },
+            move || {
+                let viewer = other.borrow().upgrade()?;
+                let path = viewer.path.borrow().clone()?;
+                let text = viewer.editor.is_modified().then(|| viewer.editor.text())?;
+                Some((path, text))
+            },
+        );
         let sidebar = gtk::Notebook::new();
         sidebar.set_show_border(false);
-        for (widget, title) in [(files.widget(), "Files"), (pages.thumbnails(), "Pages")] {
+        // Lets the panel be narrower than all tabs together.
+        sidebar.set_scrollable(true);
+        for (widget, title) in [
+            (files.widget(), "Files"),
+            (pages.thumbnails(), "Pages"),
+            (search_panel.widget(), "Search"),
+        ] {
             sidebar.append_page(widget, Some(&gtk::Label::new(Some(title))));
             sidebar.child_set_property(widget, "tab-expand", &true.to_value());
         }
@@ -247,7 +303,15 @@ impl Viewer {
             }
         });
         let document = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let viewer = created.clone();
+        let format_bar = FormatBar::new(move |format| {
+            let viewer = viewer.borrow().upgrade();
+            if let Some(viewer) = viewer {
+                viewer.apply(format);
+            }
+        });
         document.add(find_bar.widget());
+        document.add(format_bar.widget());
         document.pack_start(&stack, true, true, 0);
         paned.pack2(&document, true, false);
         paned.set_position(SIDEBAR_WIDTH);
@@ -266,11 +330,14 @@ impl Viewer {
         content.pack_start(&paned, true, true, 0);
         window.add(&content);
 
-        let viewer = Rc::new(Self {
+        let viewer = Rc::new_cyclic(|this| Self {
+            this: this.clone(),
             window,
             header,
             sidebar,
             files,
+            search_panel,
+            waiting_hit: RefCell::default(),
             stack,
             web,
             pages,
@@ -286,6 +353,12 @@ impl Viewer {
             print: gio::SimpleAction::new("print", None),
             reload: gio::SimpleAction::new("reload", None),
             save: gio::SimpleAction::new("save", None),
+            mode: Cell::new(Mode::Preview),
+            format_bar,
+            formatted: RefCell::default(),
+            is_formatted_ready: Cell::default(),
+            is_sync_due: Cell::default(),
+            source: gio::SimpleAction::new_stateful("source", None, &false.to_variant()),
             edit: gio::SimpleAction::new_stateful("edit", None, &false.to_variant()),
             paged: gio::SimpleAction::new_stateful("pages", None, &true.to_variant()),
             show_sidebar: gio::SimpleAction::new_stateful("sidebar", None, &false.to_variant()),
@@ -328,7 +401,11 @@ impl Viewer {
         let weak = Rc::downgrade(&viewer);
         viewer.web.connect_loaded(move || {
             if let Some(viewer) = weak.upgrade() {
-                viewer.lay_out_pages();
+                if viewer.mode.get() == Mode::Formatted {
+                    viewer.start_formatted();
+                } else {
+                    viewer.lay_out_pages();
+                }
             }
         });
         let weak = Rc::downgrade(&viewer);
@@ -339,7 +416,20 @@ impl Viewer {
             }
         });
         let weak = Rc::downgrade(&viewer);
+        viewer
+            .web
+            .widget()
+            .connect_button_release_event(move |_, _| {
+                if let Some(viewer) = weak.upgrade() {
+                    viewer.sync_soon();
+                }
+                glib::Propagation::Proceed
+            });
+        let weak = Rc::downgrade(&viewer);
         viewer.window.connect_key_press_event(move |_, event| {
+            if weak.upgrade().is_some_and(|v| v.press_formatted(event)) {
+                return glib::Propagation::Stop;
+            }
             if event.keyval() == gtk::gdk::keys::constants::Escape
                 && let Some(viewer) = weak.upgrade()
                 && viewer.find_bar.is_open()
@@ -393,13 +483,22 @@ impl Viewer {
         self.reload.set_enabled(false);
         self.save.set_enabled(false);
         self.edit.set_enabled(false);
+        self.source.set_enabled(false);
         self.paged.set_enabled(false);
         self.add_action(&self.print, |v| v.print());
         self.add_action(&self.reload, |v| v.reload());
         self.add_action(&self.save, |v| {
             v.save();
         });
-        self.add_action(&self.edit, |v| v.set_editing(!v.is_editing()));
+        self.add_action(&self.edit, |v| {
+            let is_markdown = v.path.borrow().as_deref().is_some_and(files::is_markdown);
+            v.set_mode(match v.mode.get() {
+                Mode::Preview if is_markdown => Mode::Formatted,
+                Mode::Preview => Mode::Source,
+                _ => Mode::Preview,
+            });
+        });
+        self.add_action(&self.source, |v| v.set_editing(!v.is_editing()));
         self.add_action(&self.paged, |v| v.set_paged(!v.is_paged()));
         self.add_action(&self.show_sidebar, |v| {
             v.set_sidebar(!is_on(&v.show_sidebar));
@@ -416,6 +515,7 @@ impl Viewer {
         for (name, run) in [
             ("open", Self::choose as fn(&Rc<Self>)),
             ("open-folder", Self::choose_folder),
+            ("find-in-files", |v| v.find_in_files()),
             ("find-next", |v| v.handle_find(Request::Next)),
             ("find-previous", |v| v.handle_find(Request::Previous)),
             ("copy", |v| v.copy()),
@@ -535,13 +635,254 @@ impl Viewer {
     }
 
     fn view(&self) -> View {
-        if self.is_editing() {
+        if self.mode.get() == Mode::Formatted {
+            View::Formatted
+        } else if self.is_editing() {
             View::Editor
         } else if self.is_paged() && !self.is_image() {
             View::Pages
         } else {
             View::Web
         }
+    }
+
+    /// Makes the page for editing the formatted text editable.
+    fn start_formatted(&self) {
+        let Some((id, script)) = self
+            .formatted
+            .borrow()
+            .as_ref()
+            .map(|document| (document.id(), document.start_script()))
+        else {
+            return;
+        };
+        let weak = self.this.clone();
+        self.web.read(&script, move |records| {
+            let Some(viewer) = weak.upgrade() else {
+                return;
+            };
+            let formatted = viewer.formatted.borrow();
+            // Another page may still have been there.
+            let (Some(document), Some(records)) = (&*formatted, records) else {
+                return;
+            };
+            if document.id() != id {
+                return;
+            }
+            let locked = document.locked(&records);
+            viewer.web.run(&format!(
+                "for (const block of {locked:?}) {{
+                    const element = document.querySelector(`[data-block='${{block}}']`);
+                    element.contentEditable = false;
+                    element.title = 'Edit this part in the source (Ctrl+Shift+E)';
+                }}
+                document.body.focus();"
+            ));
+            viewer.is_formatted_ready.set(true);
+            drop(formatted);
+            viewer.show_formats();
+        });
+    }
+
+    /// Takes over changes to the formatted text. Returns whether that worked,
+    /// or was not needed.
+    fn sync(&self) -> bool {
+        let Some((id, script)) = self.changes() else {
+            return true;
+        };
+        let result = Rc::new(RefCell::new(None));
+        let answer = result.clone();
+        self.web.read(&script, move |records| {
+            answer.replace(Some(records));
+        });
+        // Saving and closing cannot go on without the answer.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while result.borrow().is_none() && std::time::Instant::now() < until {
+            if !gtk::events_pending() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            gtk::main_iteration_do(false);
+        }
+        let records = result.take().flatten();
+        self.take_over(id, records.as_deref())
+    }
+
+    /// The formatted document and the script that returns its changes, if it is
+    /// being edited.
+    fn changes(&self) -> Option<(u32, String)> {
+        let formatted = self.formatted.borrow();
+        let document = formatted
+            .as_ref()
+            .filter(|_| self.is_formatted_ready.get())?;
+        Some((document.id(), document.read_script()))
+    }
+
+    /// Takes over what the script returned, unless another document has been
+    /// opened since.
+    fn take_over(&self, id: u32, records: Option<&str>) -> bool {
+        let text = match (&*self.formatted.borrow(), records) {
+            (Some(document), Some(records)) if document.id() == id => document.assemble(records),
+            _ => return false,
+        };
+        self.editor.change(&text);
+        true
+    }
+
+    /// Looks for changes to the formatted text a little later.
+    fn sync_soon(&self) {
+        if self.mode.get() != Mode::Formatted || self.is_sync_due.replace(true) {
+            return;
+        }
+        let weak = self.this.clone();
+        glib::timeout_add_local_once(std::time::Duration::from_millis(250), move || {
+            if let Some(viewer) = weak.upgrade()
+                && viewer.is_sync_due.take()
+                && let Some((id, script)) = viewer.changes()
+            {
+                viewer.show_formats();
+                let weak = viewer.this.clone();
+                viewer.web.read(&script, move |records| {
+                    if let Some(viewer) = weak.upgrade() {
+                        viewer.take_over(id, records.as_deref());
+                    }
+                });
+            }
+        });
+    }
+
+    /// Shows the formats at the cursor in the bar.
+    fn show_formats(&self) {
+        let bar = self.format_bar.clone();
+        self.web.read(FORMATS, move |formats| {
+            if let Some(formats) = formats {
+                bar.show(&formats);
+            }
+        });
+    }
+
+    fn apply(&self, format: Format) {
+        if !self.is_formatted_ready.get() {
+            return;
+        }
+        let web = &self.web;
+        match format {
+            Format::Block(tag) => {
+                // Lists have their own paragraphs.
+                web.run(&format!(
+                    "(() => {{
+                        const at = getSelection().anchorNode;
+                        const list = (at?.nodeType === 1 ? at : at?.parentElement)?.closest('ul, ol');
+                        if (list) document.execCommand(list.nodeName === 'UL'
+                            ? 'insertUnorderedList' : 'insertOrderedList');
+                        document.execCommand('outdent');
+                        document.execCommand('formatBlock', false, '{tag}');
+                    }})()"
+                ));
+            }
+            Format::Bold => web.execute(c"Bold"),
+            Format::Italic => web.execute(c"Italic"),
+            Format::Strikethrough => web.execute(c"Strikethrough"),
+            Format::Code => web.run(CODE),
+            Format::Link => self.edit_link(),
+            Format::BulletList => web.execute(c"InsertUnorderedList"),
+            Format::NumberedList => web.execute(c"InsertOrderedList"),
+            Format::Indent | Format::Outdent => {
+                let command = if format == Format::Indent {
+                    "indent"
+                } else {
+                    "outdent"
+                };
+                web.run(&INDENT.replace("COMMAND", command));
+            }
+            Format::Undo => web.execute(c"Undo"),
+            Format::Redo => web.execute(c"Redo"),
+        }
+        web.widget().grab_focus();
+        self.sync_soon();
+    }
+
+    fn edit_link(&self) {
+        let weak = self.this.clone();
+        let script = "(() => {
+            const at = getSelection().anchorNode;
+            const link = (at?.nodeType === 1 ? at : at?.parentElement)?.closest('a');
+            if (link) getSelection().selectAllChildren(link);
+            return link?.getAttribute('href') ?? '';
+        })()";
+        self.web.read(script, move |address| {
+            // The dialog has to wait until the web view is done with this.
+            glib::idle_add_local_once(move || {
+                let Some(viewer) = weak.upgrade() else {
+                    return;
+                };
+                let current = address.unwrap_or_default();
+                let address = format_bar::ask_address(&viewer.window, &current);
+                if let Some(address) = address {
+                    viewer.set_link(address.trim());
+                } else {
+                    viewer.show_formats();
+                }
+            });
+        });
+    }
+
+    fn set_link(&self, address: &str) {
+        let script = "(address => {
+            const selection = getSelection();
+            if (!address) document.execCommand('unlink');
+            else if (!selection.isCollapsed) document.execCommand('createLink', false, address);
+            else {
+                const link = document.createElement('a');
+                link.setAttribute('href', address);
+                link.textContent = address;
+                document.execCommand('insertHTML', false, link.outerHTML);
+            }
+        })";
+        self.web
+            .run(&format!("{script}({})", webkit::quote(address)));
+        self.web.widget().grab_focus();
+        self.sync_soon();
+    }
+
+    /// Handles a key while editing the formatted text. Returns whether it did.
+    fn press_formatted(&self, event: &gtk::gdk::EventKey) -> bool {
+        use gtk::gdk::{ModifierType as Modifiers, keys::constants as key};
+        if self.view() != View::Formatted || !self.web.widget().has_focus() {
+            return false;
+        }
+        // Any key may change the text.
+        self.sync_soon();
+        let modifiers = event.state()
+            & (Modifiers::SHIFT_MASK | Modifiers::CONTROL_MASK | Modifiers::MOD1_MASK);
+        let control = Modifiers::CONTROL_MASK;
+        let format = match event.keyval() {
+            key::Tab if modifiers.is_empty() => Format::Indent,
+            key::ISO_Left_Tab | key::Tab if modifiers == Modifiers::SHIFT_MASK => Format::Outdent,
+            keyval if modifiers == control || modifiers == control | Modifiers::SHIFT_MASK => {
+                let is_shifted = modifiers != control;
+                match keyval.to_lower().to_unicode() {
+                    Some('z') if is_shifted => Format::Redo,
+                    Some('z') => Format::Undo,
+                    Some('y') if !is_shifted => Format::Redo,
+                    Some('b') if !is_shifted => Format::Bold,
+                    Some('i') if !is_shifted => Format::Italic,
+                    Some('k') if !is_shifted => Format::Link,
+                    // Formats from elsewhere would mostly be unwanted.
+                    Some('v') => {
+                        self.web.execute(c"PasteAsPlainText");
+                        return true;
+                    }
+                    Some(digit @ '1'..='6') if !is_shifted => {
+                        let tags = ["h1", "h2", "h3", "h4", "h5", "h6"];
+                        Format::Block(tags[digit as usize - '1' as usize])
+                    }
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        };
+        self.apply(format);
+        true
     }
 
     /// The text field that is being used, if any.
@@ -557,7 +898,7 @@ impl Viewer {
         match self.view() {
             View::Editor => self.editor.copy(),
             View::Pages => self.pages.copy(),
-            View::Web => self.web.copy(),
+            View::Web | View::Formatted => self.web.copy(),
         }
     }
 
@@ -569,24 +910,106 @@ impl Viewer {
         match self.view() {
             View::Editor => self.editor.select_all(),
             View::Pages => self.pages.select_all(),
-            View::Web => self.web.select_all(),
+            View::Web | View::Formatted => self.web.select_all(),
         }
     }
 
-    fn open_find(&self, replace: bool) {
-        // Start with the selected text, as VS Code does.
+    /// The selected text, if it is suitable to search for.
+    fn text_to_find(&self) -> Option<String> {
         let selected = match self.view() {
             _ if self.focused_entry().is_some() => String::new(),
             View::Editor => self.editor.selected_text(),
             View::Pages => self.pages.selected_text(),
-            View::Web => String::new(),
+            View::Web | View::Formatted => String::new(),
         };
         let selected = selected.trim_end_matches('\n');
         let is_usable = !selected.is_empty() && !selected.contains('\n');
+        is_usable.then(|| selected.to_owned())
+    }
+
+    fn find_in_files(&self) {
+        let selected = self.text_to_find();
+        self.set_sidebar(true);
+        self.sidebar.set_current_page(Some(SEARCH_TAB));
+        self.search_panel.focus(selected.as_deref());
+    }
+
+    /// Goes to a match that was found by searching the folder.
+    fn open_hit(&self, path: &Path, hit: &Hit) {
+        let is_open = self.path.borrow().as_deref() == Some(path);
+        if !is_open {
+            self.open(path);
+            // The user may have kept the old file.
+            if self.path.borrow().as_deref() != Some(path) {
+                return;
+            }
+        }
+        let (text, options) = self.search_panel.text();
+        self.find_bar.show_search(&text, options);
+        if self.is_editing() {
+            self.edit_hit(hit);
+        } else if self.view() == View::Formatted {
+            self.show_hit(hit);
+        } else if !is_open || self.is_laying_out.get() {
+            self.waiting_hit.replace(Some(hit.clone()));
+        } else {
+            self.show_hit(hit);
+        }
+        self.search_panel.focus_results();
+    }
+
+    /// Goes to a match in the preview, or else in the editor.
+    fn show_hit(&self, hit: &Hit) {
+        let view = self.view();
+        let Ok(Some(query)) = self.find_bar.query(view == View::Pages) else {
+            return;
+        };
+        let search = self.search.get() + 1;
+        self.search.set(search);
+        if view == View::Pages {
+            let mut found = None;
+            self.jump(|| found = self.pages.find_hit(&query, hit));
+            match found {
+                Some(found) => self.find_bar.show_found(found),
+                None => self.edit_hit(hit),
+            }
+            return;
+        }
+        let (weak, hit) = (self.this.clone(), hit.clone());
+        self.web.find_hit(&query, &hit.clone(), move |found| {
+            let viewer = weak.upgrade().filter(|v| v.search.get() == search);
+            match (viewer, found) {
+                (Some(viewer), Some(found)) => viewer.find_bar.show_found(found),
+                (Some(viewer), None) => {
+                    viewer.edit_hit(&hit);
+                    viewer.search_panel.focus_results();
+                }
+                (None, _) => {}
+            }
+        });
+    }
+
+    /// Goes to a match in the editor, which also shows what the preview does
+    /// not, such as the addresses of links.
+    fn edit_hit(&self, hit: &Hit) {
+        if !self.edit.is_enabled() {
+            self.search(Step::Stay);
+            return;
+        }
+        if !self.is_editing() {
+            self.set_editing(true);
+        }
+        self.editor.select(&hit.range);
+        self.search(Step::Here);
+    }
+
+    fn open_find(&self, replace: bool) {
+        // Start with the selected text, as VS Code does.
+        let selected = self.text_to_find();
         if replace {
             self.show_replace();
         }
-        self.find_bar.open(is_usable.then_some(selected));
+        self.find_bar.open(selected.as_deref());
         self.search(Step::Here);
     }
 
@@ -624,7 +1047,7 @@ impl Viewer {
                 match self.view() {
                     View::Editor => self.editor.focus(),
                     View::Pages => self.pages.focus(),
-                    View::Web => self.web.widget().grab_focus(),
+                    View::Web | View::Formatted => self.web.widget().grab_focus(),
                 }
             }
         }
@@ -684,7 +1107,7 @@ impl Viewer {
                     self.waiting_step.set(Some(step));
                 }
             }
-            View::Web => {
+            View::Web | View::Formatted => {
                 let (latest, bar) = (self.search.clone(), self.find_bar.clone());
                 self.web.find(&query, step, move |found| {
                     if latest.get() == search {
@@ -721,6 +1144,7 @@ impl Viewer {
 
     fn open_folder(&self, folder: &Path) {
         self.files.set_root(folder);
+        self.search_panel.set_root(self.files.root());
         self.sidebar.set_current_page(Some(FILES_TAB));
         self.set_sidebar(true);
         self.files.focus();
@@ -900,7 +1324,12 @@ impl Viewer {
             && self.load(&path)
         {
             // Stay in the editor, if that is still possible.
-            self.set_editing(self.is_editing() && self.edit.is_enabled());
+            let mode = self.mode.get();
+            self.set_mode(if self.edit.is_enabled() {
+                mode
+            } else {
+                Mode::Preview
+            });
         }
     }
 
@@ -932,13 +1361,18 @@ impl Viewer {
             None => source::decode(&bytes),
         };
         self.reload.set_enabled(true);
+        self.formatted.take();
+        self.is_formatted_ready.set(false);
         self.edit.set_enabled(decoded.is_some());
+        self.source.set_enabled(decoded.is_some());
         let (text, line_ending) = decoded.unwrap_or_default();
         let previous = self.path.replace(Some(path.to_owned()));
         if previous.as_deref() != Some(path) {
             self.pages.clear();
             self.files.show(path);
+            self.search_panel.set_root(self.files.root());
         }
+        self.waiting_hit.take();
         if previous.is_none() {
             self.set_sidebar(true);
         }
@@ -958,6 +1392,10 @@ impl Viewer {
         let Some(path) = self.path.borrow().clone() else {
             return false;
         };
+        if !self.sync() {
+            self.show_error("Could not read the changes. Please try to save again.");
+            return false;
+        }
         // A missing file is simply written again.
         if std::fs::read(&path).is_ok_and(|bytes| bytes != *self.on_disk.borrow())
             && !self.confirm_overwrite()
@@ -979,11 +1417,12 @@ impl Viewer {
         }
         self.on_disk.replace(bytes);
         self.editor.set_unmodified();
+        self.search_panel.start();
         true
     }
 
     fn is_editing(&self) -> bool {
-        is_on(&self.edit)
+        self.mode.get() == Mode::Source
     }
 
     fn is_paged(&self) -> bool {
@@ -1013,7 +1452,7 @@ impl Viewer {
 
     /// Prints the preview in the background to find out what its pages are.
     fn lay_out_pages(self: &Rc<Self>) {
-        if self.path.borrow().is_none() {
+        if self.path.borrow().is_none() || self.mode.get() == Mode::Formatted {
             return;
         }
         let layout = self.layout.get() + 1;
@@ -1055,7 +1494,10 @@ impl Viewer {
                         viewer.pages.scroll_to(&id);
                     }
                     if !viewer.is_editing() {
-                        viewer.search(step);
+                        match viewer.waiting_hit.take() {
+                            Some(hit) => viewer.show_hit(&hit),
+                            None => viewer.search(step),
+                        }
                     }
                 }
                 Err(error) => {
@@ -1070,8 +1512,28 @@ impl Viewer {
         });
     }
 
+    /// Switches between editing the text of the file and the preview.
     fn set_editing(&self, editing: bool) {
+        self.set_mode(if editing { Mode::Source } else { Mode::Preview });
+    }
+
+    fn set_mode(&self, mode: Mode) {
+        if self.formatted.borrow().is_some() {
+            if !self.sync() {
+                self.show_error("Could not read the changes. Please try again.");
+                return;
+            }
+            self.formatted.take();
+            self.is_formatted_ready.set(false);
+        }
+        let old = self.mode.replace(mode);
+        if old == Mode::Formatted || mode == Mode::Formatted {
+            // The web view has another page then.
+            self.stale.set(true);
+        }
+        let editing = mode != Mode::Preview;
         self.edit.set_state(&editing.to_variant());
+        self.source.set_state(&(mode == Mode::Source).to_variant());
         // Printing uses the preview, which may be out of date while editing.
         self.print.set_enabled(!editing);
         self.paged.set_enabled(!editing && !self.is_image());
@@ -1080,23 +1542,48 @@ impl Viewer {
         self.find.set_enabled(!self.is_image());
         self.replace.set_enabled(self.edit.is_enabled());
         self.find_bar.set_editable(self.edit.is_enabled());
-        if !editing {
+        self.format_bar.set_visible(mode == Mode::Formatted);
+        if mode != Mode::Source {
             self.find_bar.set_replacing(false);
         }
         if self.is_image() {
             self.find_bar.close();
         }
-        if editing {
-            self.stack.set_visible_child(self.editor.widget());
-            self.editor.focus();
-            self.search(Step::Stay);
-        } else {
-            // An up-to-date preview keeps its scroll position.
-            if self.stale.replace(false) {
-                self.render();
+        match mode {
+            Mode::Source => {
+                self.stack.set_visible_child(self.editor.widget());
+                self.editor.focus();
+                self.search(Step::Stay);
             }
-            self.show_preview();
+            Mode::Formatted => self.show_formatted(old),
+            Mode::Preview => {
+                // An up-to-date preview keeps its scroll position.
+                if self.stale.replace(false) {
+                    self.render();
+                }
+                self.show_preview();
+            }
         }
+    }
+
+    fn show_formatted(&self, old: Mode) {
+        let Some(document) = formatted::Document::new(&self.editor.text()) else {
+            // This is rare, but then the source still works.
+            self.set_mode(Mode::Source);
+            return;
+        };
+        let path = self.path.borrow().clone().unwrap_or_default();
+        // Start at about the same place.
+        let position = if old == Mode::Preview && self.is_paged() {
+            Rc::new(Cell::new(self.pages.position()))
+        } else {
+            self.web.position()
+        };
+        let uri = gio::File::for_path(path).uri();
+        self.web.load_html(&document.html(), &uri, Some(position));
+        self.formatted.replace(Some(document));
+        self.stack.set_visible_child(self.web.widget());
+        self.web.widget().grab_focus();
     }
 
     fn render(&self) {
@@ -1160,6 +1647,7 @@ impl Viewer {
     /// Offers to save unsaved changes. Returns whether to go ahead with
     /// something that would lose them.
     fn confirm_unsaved(&self) -> bool {
+        self.sync();
         if !self.editor.is_modified() {
             return true;
         }
@@ -1296,6 +1784,48 @@ impl Viewer {
     }
 }
 
+/// The kind of paragraph at the cursor, and the names of the formats there.
+const FORMATS: &str = "(() => {
+    const at = getSelection().anchorNode;
+    const element = at?.nodeType === 1 ? at : at?.parentElement;
+    if (!element) return 'p';
+    const block = element.closest('h1, h2, h3, h4, h5, h6, pre, blockquote');
+    const formats = [block?.nodeName.toLowerCase() ?? 'p'];
+    if (document.queryCommandState('bold') && !element.closest('h1, h2, h3, h4, h5, h6, th'))
+        formats.push('b');
+    if (document.queryCommandState('italic')) formats.push('i');
+    if (document.queryCommandState('strikethrough')) formats.push('s');
+    if (element.closest('code, span[style*=monospace]') && !element.closest('pre')) formats.push('code');
+    if (element.closest('a')) formats.push('a');
+    const list = element.closest('ul, ol');
+    if (list) formats.push(list.nodeName.toLowerCase());
+    return formats.join(' ');
+})()";
+
+/// Turns the selected text into code, or code into plain text.
+const CODE: &str = "(() => {
+    const selection = getSelection(), at = selection.anchorNode;
+    const code = (at?.nodeType === 1 ? at : at?.parentElement)?.closest(
+        'code, span[style*=monospace]');
+    if (at && code && !code.closest('pre')) {
+        selection.selectAllChildren(code);
+        document.execCommand('removeFormat');
+    } else if (!selection.isCollapsed) {
+        const code = document.createElement('code');
+        code.textContent = selection.toString();
+        document.execCommand('insertHTML', false, code.outerHTML);
+    }
+})()";
+
+/// Moves a list item in or out. In code, this inserts a tab.
+const INDENT: &str = "(() => {
+    const at = getSelection().anchorNode;
+    const element = at?.nodeType === 1 ? at : at?.parentElement;
+    if (element?.closest('li')) document.execCommand('COMMAND');
+    else if (element?.closest('pre') && 'COMMAND' === 'indent')
+        document.execCommand('insertText', false, '\\t');
+})()";
+
 /// The contents of the menu bar. GTK adds the keyboard shortcuts.
 fn menu() -> gio::Menu {
     let menu = gio::Menu::new();
@@ -1320,9 +1850,13 @@ fn menu() -> gio::Menu {
                     ("_Find…", "win.find"),
                     ("Find _Next", "win.find-next"),
                     ("Find _Previous", "win.find-previous"),
+                    ("Find in F_older…", "win.find-in-files"),
                     ("_Replace…", "win.replace"),
                 ],
-                &[("_Edit Document", "win.edit")],
+                &[
+                    ("_Edit Document", "win.edit"),
+                    ("Edit _Source", "win.source"),
+                ],
             ],
         ),
         (
@@ -1537,7 +2071,7 @@ mod tests {
         edit.downcast_ref::<gtk::MenuItem>().unwrap().activate();
         settle();
         assert!(viewer.is_editing());
-        run("edit");
+        run("source");
         let actions = viewer.window.list_actions();
         let model = menu();
         let mut items = 0;
@@ -1553,7 +2087,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(items, 21);
+        assert_eq!(items, 23);
 
         // Reloading picks up a change by another program.
         std::fs::write(&path, "# New\r\n").unwrap();
@@ -1564,7 +2098,7 @@ mod tests {
         assert!(!viewer.is_editing());
 
         // Edit, preview and save.
-        run("edit");
+        run("source");
         settle();
         assert!(viewer.is_editing() && !viewer.print.is_enabled());
         append("two\n");
@@ -1572,7 +2106,7 @@ mod tests {
         assert_eq!(viewer.window.title().unwrap(), "● test.md");
         run("zoom-in");
         settle();
-        run("edit");
+        run("source");
         assert!(!viewer.is_editing() && !viewer.stale.get());
         assert_eq!(read(), "# One\r\n");
         run("save");
@@ -1627,15 +2161,20 @@ mod tests {
         assert_eq!(viewer.pages.state().1, Some(15));
         // Thumbnails follow the width of their panel, within limits.
         let before = viewer.pages.state();
-        let resize = |width| {
+        let resize = |width, expected: std::ops::Range<i32>| {
             let paned = viewer.sidebar.parent().unwrap();
             paned.downcast::<gtk::Paned>().unwrap().set_position(width);
             settle();
-            viewer.pages.thumbnail_width()
+            // The layout takes longer on a busy computer.
+            wait_for_pages(&viewer, |_| {
+                expected.contains(&viewer.pages.thumbnail_width())
+            });
+            let width = viewer.pages.thumbnail_width();
+            assert!(expected.contains(&width), "{width}");
         };
-        assert!((60..150).contains(&resize(10)));
-        assert_eq!(resize(600), 400);
-        assert_eq!(resize(276), 260);
+        resize(10, 60..150);
+        resize(600, 400..401);
+        resize(276, 260..261);
         assert_eq!(viewer.pages.state(), before);
         screenshot(&viewer.window, "pages");
         run("zoom-reset");
@@ -1777,7 +2316,7 @@ mod tests {
         );
         assert_eq!(viewer.files.selected(), Some(opened()));
         // Unsaved changes can be kept, which also keeps the selection.
-        run("edit");
+        run("source");
         append("more");
         let asked = answer(gtk::ResponseType::Cancel);
         viewer.files.click(&tree.join("b.md"));
@@ -1815,7 +2354,7 @@ mod tests {
             assert_eq!(plain, render::escape(script));
         }
         screenshot(&viewer.window, "script");
-        run("edit");
+        run("source");
         append("# end\n");
         settle();
         screenshot(&viewer.window, "code");
@@ -1837,7 +2376,7 @@ mod tests {
 
         // Files that cannot be saved faithfully are only shown.
         std::fs::write(&path, b"caf\xe9").unwrap();
-        run("edit");
+        run("source");
         run("reload");
         assert!(!viewer.is_editing() && !viewer.edit.is_enabled());
 
@@ -1998,10 +2537,10 @@ mod tests {
         run("copy");
         settle();
         assert!(clipboard().contains("if x {\n    indented\n}"));
-        run("edit");
+        run("source");
         run("select-all");
         assert!(clipboard().starts_with("# Title here\n"));
-        run("edit");
+        run("source");
         viewer.set_paged(true);
 
         // Back and forward, on the pages.
@@ -2053,7 +2592,7 @@ mod tests {
         run("back");
         is_at(&first, page);
         // Unsaved changes can be kept.
-        run("edit");
+        run("source");
         append("more");
         let asked = answer(gtk::ResponseType::Cancel);
         run("forward");
@@ -2311,7 +2850,7 @@ mod tests {
         viewer.pages.focus();
         viewer.handle_find(Request::Close);
         assert!(!bar.is_open());
-        run("edit");
+        run("source");
         buffer.select_range(&buffer.start_iter(), &buffer.iter_at_offset(7));
         run("find");
         settle();
@@ -2336,5 +2875,621 @@ mod tests {
         settle();
         assert!(asked.get());
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs a display"]
+    fn searches_the_folder() {
+        let (viewer, folder) = start("folder");
+        let run = |name: &str| viewer.window.lookup_action(name).unwrap().activate(None);
+        let panel = viewer.search_panel.clone();
+        let filler = "Some text.\n\n".repeat(150);
+        std::fs::create_dir_all(folder.join("docs")).unwrap();
+        let (one, two) = (folder.join("one.md"), folder.join("docs/two.md"));
+        std::fs::write(
+            &one,
+            format!("# One\n\nAn apple [here](apple.html).\n\n{filler}Last *Apple* pie\n"),
+        )
+        .unwrap();
+        std::fs::write(&two, format!("{filler}A green apple\n")).unwrap();
+        std::fs::write(folder.join("run.sh"), "#!/bin/sh\necho apple\n").unwrap();
+        let opened = || viewer.path.borrow().clone();
+        let y = || viewer.pages.state().2;
+        let find = |text: &str, options: &str, include: &str, exclude: &str| {
+            panel.fill(text, options, include, exclude);
+            settle();
+            panel.status()
+        };
+
+        run("find-in-files");
+        settle();
+        assert!(viewer.sidebar.is_visible());
+        assert_eq!(find("apple", "", "", ""), "Open a folder first.");
+        viewer.open_folder(&folder);
+        run("find-in-files");
+        settle();
+        assert_eq!(viewer.sidebar.current_page(), Some(SEARCH_TAB));
+        assert_eq!(panel.status(), "5 results in 3 files");
+        assert_eq!(find("apple", "c", "", ""), "4 results in 3 files");
+        assert_eq!(find("a.ple", "r", "*.md", ""), "4 results in 2 files");
+        assert_eq!(find("apple", "", "", "docs"), "4 results in 2 files");
+        assert_eq!(find("ppl", "w", "", ""), "No results");
+        assert_eq!(find("a(", "r", "", ""), "Not valid: unclosed group");
+        assert_eq!(find("", "", "", ""), "");
+        assert_eq!(find("apple", "", "", ""), "5 results in 3 files");
+        screenshot(&viewer.window, "folder");
+
+        // On the pages. Folders and files are in order: docs, one.md, run.sh.
+        panel.click(0, 0);
+        settle();
+        wait_for_pages(&viewer, |count| count > 1);
+        assert_eq!(opened(), Some(two.clone()));
+        assert!(y() > 1000.0 && viewer.find_bar.is_open());
+        assert_eq!(viewer.find_bar.status(), "1 of 1");
+        // The results stay, for the next one.
+        assert_eq!(viewer.sidebar.current_page(), Some(SEARCH_TAB));
+        assert_eq!(panel.status(), "5 results in 3 files");
+        panel.click(1, 2);
+        settle();
+        wait_for_pages(&viewer, |count| count > 1);
+        assert_eq!(opened(), Some(one.clone()));
+        assert_eq!(viewer.find_bar.status(), "2 of 2");
+        assert!(y() > 1000.0);
+        screenshot(&viewer.window, "folder-hit");
+        panel.click(1, 0);
+        settle();
+        assert_eq!(viewer.find_bar.status(), "1 of 2");
+        assert_eq!(y(), 0.0);
+        // Going back works as with links.
+        run("back");
+        settle();
+        assert!(y() > 1000.0);
+        // The address of a link only shows in the editor.
+        panel.click(1, 1);
+        settle();
+        assert!(viewer.is_editing());
+        assert_eq!(viewer.editor.selected_text(), "apple");
+        assert_eq!(viewer.find_bar.status(), "2 of 3");
+        panel.click(1, 2);
+        settle();
+        assert_eq!(viewer.find_bar.status(), "3 of 3");
+
+        // Unsaved changes count, and saving searches again.
+        let view = viewer.editor.widget().clone().downcast::<gtk::Bin>();
+        let view = view.unwrap().child().unwrap();
+        let buffer = view.downcast_ref::<gtk::TextView>().unwrap().buffer();
+        let buffer = buffer.unwrap();
+        buffer.insert(&mut buffer.end_iter(), "apple apple\n");
+        assert_eq!(find("apple", "", "one.md", ""), "5 results in 1 file");
+        std::fs::write(folder.join("docs/new.md"), "apple").unwrap();
+        panel.fill("apple", "", "", "");
+        run("save");
+        settle();
+        assert_eq!(panel.status(), "8 results in 4 files");
+
+        // In the web view.
+        viewer.set_editing(false);
+        viewer.set_paged(false);
+        settle();
+        wait_for_pages(&viewer, |count| count > 1);
+        let position = || {
+            let position = viewer.web.position();
+            settle();
+            position.get().unwrap()
+        };
+        panel.click(2, 2);
+        settle();
+        assert_eq!(viewer.find_bar.status(), "2 of 4");
+        assert!(position() > 0.5);
+        panel.click(2, 0);
+        settle();
+        assert_eq!(viewer.find_bar.status(), "1 of 4");
+        assert!(position() < 0.1);
+        panel.click(1, 0);
+        settle();
+        wait_for_pages(&viewer, |count| count > 1);
+        assert_eq!(opened(), Some(two));
+        assert_eq!(viewer.find_bar.status(), "1 of 1");
+        assert!(position() > 0.5);
+        panel.click(2, 0);
+        settle();
+        wait_for_pages(&viewer, |count| count > 1);
+        panel.click(2, 1);
+        settle();
+        assert!(viewer.is_editing());
+        assert_eq!(viewer.find_bar.status(), "2 of 5");
+
+        // Many results neither block the window nor go on forever.
+        for index in 0..60 {
+            let text = "apple and more\n".repeat(200);
+            std::fs::write(folder.join(format!("many{index}.txt")), text).unwrap();
+        }
+        let begin = std::time::Instant::now();
+        panel.start();
+        let mut longest = std::time::Duration::ZERO;
+        while panel.status() == "Searching…" || panel.status().ends_with("searching…") {
+            let step = std::time::Instant::now();
+            gtk::main_iteration_do(false);
+            longest = longest.max(step.elapsed());
+        }
+        println!(
+            "LARGE folder {:?}, longest step {longest:?}",
+            begin.elapsed()
+        );
+        assert!(
+            panel.status().starts_with("The first 10000 results"),
+            "{}",
+            panel.status()
+        );
+        run("close");
+        settle();
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// Selects a text in the web view. An empty one after `|` puts the cursor
+    /// there.
+    fn select_text(viewer: &Viewer, text: &str) {
+        let script = "(text => {
+            const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+            const cursor = text.indexOf('|'), wanted = text.replace('|', '');
+            let node;
+            while ((node = walker.nextNode())) {
+                const start = node.data.indexOf(wanted);
+                if (start < 0) continue;
+                if (cursor < 0) getSelection().setBaseAndExtent(node, start, node, start + wanted.length);
+                else getSelection().collapse(node, start + cursor);
+                return 'found';
+            }
+            return 'missing';
+        })";
+        let found = Rc::new(RefCell::new(None));
+        let result = found.clone();
+        viewer.web.read(
+            &format!("{script}({})", webkit::quote(text)),
+            move |found| {
+                result.replace(found);
+            },
+        );
+        while found.borrow().is_none() {
+            gtk::main_iteration_do(false);
+        }
+        assert_eq!(found.take().as_deref(), Some("found"), "{text}");
+    }
+
+    fn type_text(viewer: &Viewer, text: &str) {
+        for (index, line) in text.split('\n').enumerate() {
+            if index > 0 {
+                viewer.web.run("document.execCommand('insertParagraph')");
+            }
+            let line = webkit::quote(line);
+            viewer.web.run(&format!(
+                "document.execCommand('insertText', false, {line})"
+            ));
+        }
+    }
+
+    /// Waits until the formatted text can be edited. Returns the locked blocks.
+    fn wait_for_formatted(viewer: &Viewer) -> usize {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !viewer.is_formatted_ready.get() && std::time::Instant::now() < until {
+            gtk::main_iteration_do(false);
+        }
+        assert!(viewer.is_formatted_ready.get());
+        let locked = Rc::new(RefCell::new(None));
+        let result = locked.clone();
+        let script = "document.querySelectorAll('[contenteditable=false]').length + ''";
+        viewer.web.read(script, move |count| {
+            result.replace(count);
+        });
+        while locked.borrow().is_none() {
+            gtk::main_iteration_do(false);
+        }
+        locked.take().unwrap().parse().unwrap()
+    }
+
+    #[test]
+    #[ignore = "needs a display"]
+    fn edits_formatted_text() {
+        let (viewer, folder) = start("formatted");
+        let run = |name: &str| viewer.window.lookup_action(name).unwrap().activate(None);
+        let path = folder.join("test.md");
+        let original = "---\ntitle: Test\n---\n\nTitle here\n==========\nFirst paragraph with __bold__, _italic_ and\n\
+            a second line, snake_case, 2 * 3 [link][ref] and `code`.\n\n\n\
+            * one\n* two\n    * inner\n* three\n\n\
+            1) first\n2) next\n\n- [ ] open\n- [x] done\n\n\
+            | Name | Count |\n|------|------:|\n| a | 1 |\n| b \\| c | 22 |\n\n\
+            ```rust ignore\nfn main() {\n    a_b();\n}\n```\n\n\
+            > A quote\n> goes on\n\n<div align=\"center\">raw</div>\n\n\
+            [ref]: https://example.org \"Title\"\n\n***\n\nNote[^1] and www.example.org.\n\n[^1]: The note.\n\nLast.\n";
+        std::fs::write(&path, original).unwrap();
+        viewer.open(&path);
+        settle();
+        assert!(!viewer.format_bar.widget().is_visible());
+        let text = || {
+            assert!(viewer.sync());
+            viewer.editor.text()
+        };
+        let begin = || {
+            run("edit");
+            let locked = wait_for_formatted(&viewer);
+            settle();
+            locked
+        };
+        // Only the HTML and the footnote are locked. Nothing changes by itself.
+        assert_eq!(begin(), 2);
+        assert_eq!(viewer.view(), View::Formatted);
+        assert_eq!(text(), original);
+        assert!(!viewer.editor.is_modified() && !viewer.print.is_enabled());
+        screenshot(&viewer.window, "formatted");
+
+        // Every edit starts from the original.
+        let edit = |change: &dyn Fn()| {
+            change();
+            let result = text();
+            if !viewer.editor.is_modified() {
+                return "nothing changed".to_owned();
+            }
+            let asked = answer(gtk::ResponseType::No);
+            run("reload");
+            assert!(asked.get());
+            wait_for_formatted(&viewer);
+            assert_eq!(text(), original);
+            result
+        };
+        let failures = Cell::new(0);
+        let check = |changed: String, expected: String| {
+            if changed != expected {
+                failures.set(failures.get() + 1);
+                let start = changed.bytes().zip(expected.bytes());
+                let start = start.take_while(|(a, b)| a == b).count().saturating_sub(15);
+                let show = |text: &str| {
+                    let end = (start + 110).min(text.len());
+                    String::from_utf8_lossy(&text.as_bytes()[start.min(end)..end]).into_owned()
+                };
+                println!("WRONG {:?}\n   not {:?}", show(&changed), show(&expected));
+            }
+        };
+        let expect = |old: &str, new: &str| {
+            assert!(original.contains(old), "{old}");
+            original.replacen(old, new, 1)
+        };
+        let select = |text: &str| select_text(&viewer, text);
+        let write = |text: &str| type_text(&viewer, text);
+        let changed = edit(&|| {
+            select("First|");
+            write(" new");
+        });
+        let line = "First new paragraph with **bold**, *italic* and\na second line, snake_case, 2 \\* 3 \
+                    [link](https://example.org \"Title\") and `code`.";
+        let end = original.find("\n\n\n* one").unwrap();
+        let first = original.find("First").unwrap();
+        let start = first;
+        // The heading now has an empty line below it.
+        let expected = format!("{}\n{line}{}", &original[..start], &original[end..]);
+        check(changed, expected);
+        // Typed text that looks like markup stays text.
+        let changed = edit(&|| {
+            select("Last.|");
+            write("\n# no *heading* <b> [a](b) 1_a_\n1. no list\n- none");
+        });
+        let new =
+            "Last.\n\n\\# no \\*heading\\* \\<b> \\[a](b) 1_a\\_\n\n1\\. no list\n\n\\- none\n";
+        check(changed, expect("Last.\n", new));
+        // Formats.
+        for (format, wanted) in [
+            (Format::Bold, "**Last**."),
+            (Format::Italic, "*Last*."),
+            (Format::Strikethrough, "~~Last~~."),
+            (Format::Code, "`Last`."),
+            (Format::Block("h2"), "## Last."),
+            (Format::Block("blockquote"), "> Last."),
+            (Format::BulletList, "- Last."),
+            (Format::NumberedList, "1. Last."),
+        ] {
+            let changed = edit(&|| {
+                select("Last");
+                viewer.apply(format);
+            });
+            println!("{format:?}");
+            check(changed, expect("Last.", wanted));
+        }
+        let changed = edit(&|| {
+            select("Last");
+            viewer.set_link("other file.md");
+        });
+        check(changed, expect("Last", "[Last](<other file.md>)"));
+        // Headings keep their level, and turn into text.
+        let changed = edit(&|| {
+            select("Title here|");
+            write("!\nBelow");
+        });
+        let heading = "Title here\n==========\n";
+        check(changed, expect(heading, "# Title here!\n\nBelow\n\n"));
+        let changed = edit(&|| {
+            select("Title here");
+            viewer.apply(Format::Block("p"));
+        });
+        check(changed, expect(heading, "Title here\n\n"));
+        // Lists.
+        let changed = edit(&|| {
+            select("two|");
+            write("\nnew");
+        });
+        check(
+            changed,
+            expect("* two\n    * inner\n", "* two\n* new\n  * inner\n"),
+        );
+        let changed = edit(&|| {
+            select("three|");
+            write("\nnew");
+            settle();
+            viewer.apply(Format::Indent);
+        });
+        check(
+            changed,
+            expect("    * inner\n* three\n", "  * inner\n* three\n  * new\n"),
+        );
+        let changed = edit(&|| {
+            select("next|");
+            write("\nthird");
+        });
+        check(changed, expect("2) next\n", "2) next\n3) third\n"));
+        let changed = edit(&|| {
+            select("done|");
+            write("!");
+        });
+        check(changed, expect("done", "done!"));
+        // Code turns back into text.
+        let changed = edit(&|| {
+            select("|code");
+            viewer.apply(Format::Code);
+        });
+        check(
+            changed,
+            format!(
+                "{}\n{}{}",
+                &original[..first],
+                line.replace("First new", "First").replace("`", ""),
+                &original[end..]
+            ),
+        );
+        // Tables and code.
+        let changed = edit(&|| {
+            select("22");
+            write("3|4");
+        });
+        let table =
+            "| Name   | Count |\n| ------ | ----: |\n| a      | 1     |\n| b \\| c | 3\\|4  |\n";
+        let start = original.find("| Name").unwrap();
+        let end = original.find("\n```rust").unwrap();
+        check(
+            changed,
+            format!("{}{table}{}", &original[..start], &original[end..]),
+        );
+        let changed = edit(&|| {
+            select("a_b();|");
+            viewer.web.run("document.execCommand('insertLineBreak')");
+            write("  *c;");
+        });
+        check(changed, expect("a_b();\n", "a_b();\n  *c;\n"));
+        let changed = edit(&|| {
+            select("goes on|");
+            write(" and on");
+        });
+        check(changed, expect("goes on", "goes on and on"));
+        // Joining and removing blocks.
+        let changed = edit(&|| {
+            select("First paragraph with ");
+            viewer.web.run(
+                "const p = getSelection().anchorNode.parentElement;
+                getSelection().selectAllChildren(p); document.execCommand('delete');",
+            );
+        });
+        assert!(!changed.contains("First") && changed.contains("[ref]: https"));
+        assert!(changed.contains("==========\n") && changed.contains("\n* one\n"));
+
+        assert_eq!(failures.get(), 0);
+        // Undo gives the exact original back.
+        select("Last");
+        viewer.apply(Format::Bold);
+        settle();
+        assert_eq!(viewer.format_bar.state(), "p b");
+        assert_ne!(text(), original);
+        viewer.apply(Format::Undo);
+        settle();
+        assert_eq!(text(), original);
+        select("|inner");
+        viewer.show_formats();
+        settle();
+        assert_eq!(viewer.format_bar.state(), "p ul");
+
+        // Keys, some of which do something else elsewhere.
+        let press = |key: gtk::gdk::keys::Key, state: gtk::gdk::ModifierType| {
+            for kind in [
+                gtk::gdk::EventType::KeyPress,
+                gtk::gdk::EventType::KeyRelease,
+            ] {
+                let mut event = gtk::gdk::Event::new(kind);
+                let seat = viewer.window.display().default_seat().unwrap();
+                event.set_device(seat.keyboard().as_ref());
+                // SAFETY: these types of event are GdkEventKeys, and take over
+                // the reference to the window.
+                unsafe {
+                    use gtk::glib::translate::*;
+                    let raw: *mut gtk::gdk::ffi::GdkEvent = event.to_glib_none_mut().0;
+                    let raw: *mut gtk::gdk::ffi::GdkEventKey = raw.cast();
+                    (*raw).window = viewer.window.window().unwrap().to_glib_full();
+                    (*raw).keyval = *key;
+                    (*raw).state = state.bits();
+                }
+                viewer.window.event(&event);
+            }
+            settle();
+        };
+        use gtk::gdk::{ModifierType as Modifiers, keys::constants as key};
+        select("Last");
+        press(key::b, Modifiers::CONTROL_MASK);
+        assert!(viewer.sidebar.is_visible());
+        assert_eq!(viewer.editor.text(), expect("Last.", "**Last**."));
+        press(key::z, Modifiers::CONTROL_MASK);
+        assert_eq!(viewer.editor.text(), original);
+        select("Last|");
+        press(key::_3, Modifiers::CONTROL_MASK);
+        assert_eq!(viewer.editor.text(), expect("Last.", "### Last."));
+        press(key::z, Modifiers::CONTROL_MASK);
+        press(key::x, Modifiers::empty());
+        assert_eq!(viewer.editor.text(), expect("Last.", "Lastx."));
+        assert_eq!(viewer.window.title().unwrap(), "● test.md");
+        press(key::z, Modifiers::CONTROL_MASK);
+        select("three|");
+        press(key::Tab, Modifiers::empty());
+        assert!(
+            viewer
+                .editor
+                .text()
+                .contains("* two\n  * inner\n  * three\n")
+        );
+        press(key::z, Modifiers::CONTROL_MASK);
+        // These are what Backspace and Delete do.
+        let delete = |place: &str, command: &std::ffi::CStr| {
+            if place == "note|" {
+                viewer.web.run(
+                    "for (const p of document.querySelectorAll('p'))
+                        if (p.textContent.startsWith('Note'))
+                            getSelection().collapse(p.lastChild, p.lastChild.length);",
+                );
+            } else {
+                select(place);
+            }
+            viewer.web.execute(command);
+            settle();
+            let result = text();
+            if result != original {
+                press(key::z, Modifiers::CONTROL_MASK);
+                assert_eq!(text(), original);
+            }
+            result
+        };
+        assert_eq!(delete("Last|", c"DeleteBackward"), expect("Last.", "Las."));
+        assert_eq!(delete("|Last.", c"DeleteForward"), expect("Last.", "ast."));
+        assert_eq!(delete("Last", c"DeleteBackward"), expect("Last.", "."));
+        // Locked blocks do not disappear along the way, but others are joined.
+        assert_eq!(delete("|Last.", c"DeleteBackward"), original);
+        assert_eq!(delete("note|", c"DeleteForward"), original);
+        let joined = delete("|First", c"DeleteBackward");
+        assert!(joined.contains("Title hereFirst"), "{joined}");
+        gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD).set_text("*a*\nb");
+        select("Last|");
+        press(key::v, Modifiers::CONTROL_MASK);
+        let pasted = viewer.editor.text();
+        assert!(pasted.contains("Last\\*a\\*"), "{pasted}");
+        press(key::z, Modifiers::CONTROL_MASK);
+        assert_eq!(viewer.editor.text(), original);
+
+        // The title shows changes, and saving keeps the mode.
+        select("Last");
+        write("Final");
+        viewer.sync_soon();
+        settle();
+        assert_eq!(viewer.window.title().unwrap(), "● test.md");
+        run("save");
+        let saved = expect("Last", "Final");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+        assert_eq!(viewer.view(), View::Formatted);
+        // Closing at once does not lose anything.
+        select("Final");
+        write("Very last");
+        let asked = answer(gtk::ResponseType::Cancel);
+        run("close");
+        settle();
+        assert!(asked.get());
+        // Both ways of editing have the same text, and so does the preview.
+        run("source");
+        assert_eq!(viewer.view(), View::Editor);
+        assert_eq!(viewer.editor.text(), expect("Last", "Very last"));
+        run("edit");
+        assert_eq!(viewer.view(), View::Pages);
+        wait_for_pages(&viewer, |count| count > 0);
+        run("find");
+        viewer.find_bar.fill("very last", "", "");
+        settle();
+        assert_eq!(viewer.find_bar.status(), "1 of 1");
+        begin();
+        viewer.search(Step::Here);
+        settle();
+        assert_eq!(viewer.find_bar.status(), "1 of 1");
+        screenshot(&viewer.window, "formatted-end");
+        // The page of the last document does not get mixed up with the next.
+        run("save");
+        let other = folder.join("other.md");
+        std::fs::write(&other, "# Other\n\nText __here__.\n").unwrap();
+        viewer.open(&other);
+        viewer.set_mode(Mode::Formatted);
+        viewer.start_formatted();
+        assert_eq!(wait_for_formatted(&viewer), 0);
+        assert_eq!(text(), "# Other\n\nText __here__.\n");
+        settle();
+        select("Other");
+        write("Another");
+        let asked = answer(gtk::ResponseType::No);
+        run("close");
+        settle();
+        assert!(asked.get());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// Opens all documents in the folder `DOCUMENTS` to edit them, without
+    /// saving anything.
+    #[test]
+    #[ignore = "needs a display and documents"]
+    fn leaves_real_documents_alone() {
+        let Some(root) = std::env::var_os("DOCUMENTS") else {
+            return;
+        };
+        let (viewer, _) = start("documents");
+        let (mut count, mut blocks, mut locked) = (0, 0, 0);
+        for entry in ignore::Walk::new(root).flatten() {
+            let path = entry.path();
+            if !path.is_file() || !files::is_markdown(path) {
+                continue;
+            }
+            viewer.open(path);
+            let original = viewer.editor.text();
+            viewer.set_mode(Mode::Formatted);
+            if viewer.mode.get() != Mode::Formatted {
+                println!("DOCS source only: {}", path.display());
+                continue;
+            }
+            let now = wait_for_formatted(&viewer);
+            assert!(viewer.sync());
+            assert!(viewer.editor.text() == original, "{}", path.display());
+            // Type a letter into every block. Nothing else may change.
+            viewer.web.run(
+                "for (const block of document.querySelectorAll('[data-block]')) {
+                    const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+                    let node, last;
+                    while ((node = walker.nextNode())) if (node.data.trim()) last = node;
+                    if (!last) continue;
+                    getSelection().collapse(last, last.data.trimEnd().length);
+                    document.execCommand('insertText', false, 'Ω');
+                }",
+            );
+            assert!(viewer.sync());
+            let (old, new) = (formatted::Document::new(&original), viewer.editor.text());
+            let new = formatted::Document::new(&new);
+            for (old, new) in old.unwrap().blocks().zip(new.unwrap().blocks()) {
+                let new = new.replacen('Ω', "", 1);
+                assert_eq!(old, new, "{}", path.display());
+            }
+            viewer.formatted.take();
+            viewer.editor.load(&original, path);
+            let all = formatted::Document::new(&original)
+                .unwrap()
+                .blocks()
+                .count();
+            println!("DOCS {now} of {all} locked: {}", path.display());
+            (count, blocks, locked) = (count + 1, blocks + all, locked + now);
+        }
+        println!("DOCS {count} documents, {locked} of {blocks} blocks locked");
     }
 }
