@@ -55,6 +55,7 @@ html:has(> .sheet) { color-scheme: light; background: #cbc7c3; }
 .sheet > :first-child > :first-child { margin-top: 0; }
 .sheet > [contenteditable=false] { opacity: .6; cursor: not-allowed; }
 .sheet a { cursor: text; }
+.sheet pre { white-space: pre-wrap; }
 /* This is how WebKit inserts code. */
 .sheet span[style*=monospace] { background: var(--code); border-radius: 5px; padding: .15em .35em; }
 

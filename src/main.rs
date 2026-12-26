@@ -3891,6 +3891,46 @@ mod tests {
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
+    #[test]
+    #[ignore = "needs a display"]
+    fn fits_wide_content_on_the_sheet() {
+        let (viewer, folder) = start("wide");
+        let path = folder.join("wide.md");
+        let text = "One instance, four listeners:\n\n\
+            | Listener | Endpoint | Security | For |\n|---|---|---|---|\n\
+            | `public` | `https://0.0.0.0:443` | TLS | players' browsers |\n\
+            | `accounts` | `example+unix:///run/service/game/accounts.sock` | file permissions | the game server, on the same machine |\n\
+            | `accounts-remote` | `example+tls://10.0.0.5:7000` | mTLS | the game server, from another machine |\n\
+            | `admin` | `example://127.0.0.1:9000` | none (local only) | administration tools |\n\n\
+            ```text\nclient ──► listener ──► sessions queue ──► worker ──────────────────► request handler\n\
+            \x20             │  accept only                   │  IP check, TLS / mTLS handshake,\n\
+            \x20             │                                │  repeat until the connection closes\n```\n\n\
+            | A | B |\n|---|---|\n| short | `code` |\n";
+        std::fs::write(&path, text).unwrap();
+        viewer.open(&path);
+        settle();
+        wait_for_pages(&viewer, |count| count > 0);
+        screenshot(&viewer.window, "wide-pages");
+        viewer.window.lookup_action("edit").unwrap().activate(None);
+        assert_eq!(wait_for_formatted(&viewer), 0);
+        settle();
+        screenshot(&viewer.window, "wide-sheet");
+        let widths = Rc::new(RefCell::new(None));
+        let result = widths.clone();
+        viewer.web.read(
+            "[...document.querySelectorAll('table, pre')].map(e =>
+                Math.max(e.scrollWidth, e.offsetWidth) - e.parentElement.clientWidth).join()",
+            move |widths| {
+                result.replace(widths);
+            },
+        );
+        settle();
+        let all = widths.take().unwrap();
+        let mut widths = all.split(',').map(|width| width.parse::<i32>().unwrap());
+        assert!(widths.all(|width| width <= 0), "{all}");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
     /// Opens all documents in the folder `DOCUMENTS` to edit them, without
     /// saving anything.
     #[test]

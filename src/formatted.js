@@ -257,5 +257,18 @@
       })) event.preventDefault();
     });
   }
+  // Printing makes everything smaller if a table is too wide for the paper, by
+  // half at most. Do the same here, so that this looks like Page View.
+  const style = getComputedStyle(body), smallest = 5.5 * 96 / 72;
+  const limit = body.getBoundingClientRect().right - parseFloat(style.paddingRight);
+  for (let tries = 0; tries < 5; tries++) {
+    const excess = Math.max(1, ...[...body.querySelectorAll("table")].map(table => {
+      const { left, right } = table.getBoundingClientRect();
+      return (right - left) / (limit - left);
+    }));
+    const size = parseFloat(style.fontSize);
+    if (excess < 1.001 || size <= smallest) break;
+    body.style.fontSize = `${Math.max(smallest, size / excess * .998)}px`;
+  }
   return records.join("\u001e");
 })
