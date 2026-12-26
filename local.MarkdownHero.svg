@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#22d3ee"/>
+      <stop offset=".5" stop-color="#4f6bf6"/>
+      <stop offset="1" stop-color="#a21caf"/>
+    </linearGradient>
+    <linearGradient id="paper" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#e6eafc"/>
+    </linearGradient>
+    <linearGradient id="cape" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fb4b5f"/>
+      <stop offset="1" stop-color="#be123c"/>
+    </linearGradient>
+  </defs>
+  <!-- Tile with a darker lower edge -->
+  <rect x="8" y="10" width="112" height="112" rx="26" fill="#4a1272"/>
+  <rect x="8" y="6" width="112" height="112" rx="26" fill="url(#tile)"/>
+  <!-- Cape with its shadow and folds -->
+  <path d="M34 50C30 70 26 88 17 103c9 5 17 5 24 1 8 6 17 7 25 2 8 6 17 5 24-1 8 3 16 0 22-8-9-13-14-29-18-47z" fill="#1e1b4b" opacity=".3" transform="translate(0 4)"/>
+  <path d="M34 50C30 70 26 88 17 103c9 5 17 5 24 1 8 6 17 7 25 2 8 6 17 5 24-1 8 3 16 0 22-8-9-13-14-29-18-47z" fill="url(#cape)"/>
+  <path d="M94 58c1 18 1 32-4 47 8 3 16 0 22-8-9-11-14-24-18-39zM34 58c1 18 2 32 7 46-7 4-15 4-24-1 9-14 13-29 17-45z" fill="#881337" opacity=".35"/>
+  <!-- Sheet with a folded corner -->
+  <path d="M41 16h32l22 22v53a7 7 0 0 1-7 7H41a7 7 0 0 1-7-7V23a7 7 0 0 1 7-7z" fill="url(#paper)"/>
+  <path d="M73 16l22 22H80a7 7 0 0 1-7-7z" fill="#a9b8f5"/>
+  <!-- Mask -->
+  <path d="M30 39c11-4 23-3 34.500 2C76 36 88 35 99 39c0 13-6 20-16 20-8 0-14-4-18.500-9C60 55 54 59 46 59c-10 0-16-7-16-20z" fill="#312e81"/>
+  <path d="M39 45c6-1 12 1 17 5-6 4-15 3-17-5zM90 45c-6-1-12 1-17 5 6 4 15 3 17-5z" fill="#ffffff"/>
+  <!-- Emblem with an M -->
+  <path d="M46 64h37l6 9-24.500 21L40 73z" fill="#f59e0b" stroke="#b45309" stroke-width="2" stroke-linejoin="round"/>
+  <path d="M54.500 82V67h5l5 6 5-6h5v15h-5v-7.500l-5 6-5-6V82z" fill="#312e81"/>
+</svg>

@@ -528,7 +528,7 @@ fn evaluate_any(
             script.to_glib_none().0,
             -1,
             // Keeps clear of anything the document defines.
-            c"markdown-viewer".as_ptr(),
+            c"markdown-hero".as_ptr(),
             std::ptr::null(),
             std::ptr::null_mut(),
             Some(finish),

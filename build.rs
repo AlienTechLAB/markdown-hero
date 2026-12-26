@@ -29,11 +29,11 @@ fn main() {
         },
         None => "unknown".into(),
     };
-    println!("cargo::rustc-env=MARKDOWN_VIEWER_COMMIT={commit}");
+    println!("cargo::rustc-env=MARKDOWN_HERO_COMMIT={commit}");
 
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
     let seconds = now.expect("clock is set after 1970").as_secs();
-    println!("cargo::rustc-env=MARKDOWN_VIEWER_BUILD_TIME={seconds}");
+    println!("cargo::rustc-env=MARKDOWN_HERO_BUILD_TIME={seconds}");
 }
 
 fn git(args: &[&str]) -> Option<String> {

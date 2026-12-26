@@ -34,8 +34,8 @@ use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use webkit::{Position, WebView};
 
-const APP_ID: &str = "local.MarkdownViewer";
-const APP_NAME: &str = "Markdown Viewer";
+const APP_ID: &str = "local.MarkdownHero";
+const APP_NAME: &str = "Markdown Hero";
 /// The sizes offered in the zoom list, in percent.
 const ZOOM_LEVELS: [i32; 9] = [50, 75, 100, 125, 150, 200, 300, 400, 500];
 /// The largest text file to open, in bytes. Laying out more takes too long.
@@ -1464,7 +1464,7 @@ impl Viewer {
         }
         // The runtime directory is private to the user.
         let name = format!(
-            "markdown-viewer-{}-{}.pdf",
+            "markdown-hero-{}-{}.pdf",
             std::process::id(),
             glib::uuid_string_random()
         );
@@ -1759,7 +1759,7 @@ impl Viewer {
         dialog.set_version(Some(env!("CARGO_PKG_VERSION")));
         dialog.set_comments(Some(&format!(
             "Commit: {}\nBuilt: {}",
-            env!("MARKDOWN_VIEWER_COMMIT"),
+            env!("MARKDOWN_HERO_COMMIT"),
             build_time()
         )));
         dialog.connect_response(|dialog, _| dialog.close());
@@ -1893,7 +1893,7 @@ fn is_on(action: &gio::SimpleAction) -> bool {
 
 /// The app's icon, which is built in so that it does not need installing.
 fn icon(size: i32) -> Option<gdk_pixbuf::Pixbuf> {
-    let data = glib::Bytes::from_static(include_bytes!("../local.MarkdownViewer.svg"));
+    let data = glib::Bytes::from_static(include_bytes!("../local.MarkdownHero.svg"));
     let stream = gio::MemoryInputStream::from_bytes(&data);
     let cancellable = gio::Cancellable::NONE;
     gdk_pixbuf::Pixbuf::from_stream_at_scale(&stream, size, size, true, cancellable).ok()
@@ -1901,7 +1901,7 @@ fn icon(size: i32) -> Option<gdk_pixbuf::Pixbuf> {
 
 /// The build time in the user's time zone.
 fn build_time() -> String {
-    env!("MARKDOWN_VIEWER_BUILD_TIME")
+    env!("MARKDOWN_HERO_BUILD_TIME")
         .parse()
         .ok()
         .and_then(|seconds| glib::DateTime::from_unix_local(seconds).ok())
@@ -2018,7 +2018,7 @@ mod tests {
         settings.set_gtk_xft_dpi(96 * 1024);
         let app = gtk::Application::new(None, gio::ApplicationFlags::NON_UNIQUE);
         app.register(gio::Cancellable::NONE).unwrap();
-        let folder = format!("markdown-viewer-{name}-{}", std::process::id());
+        let folder = format!("markdown-hero-{name}-{}", std::process::id());
         let folder = std::env::temp_dir().join(folder);
         std::fs::create_dir_all(&folder).unwrap();
         let viewer = Viewer::new(&app);

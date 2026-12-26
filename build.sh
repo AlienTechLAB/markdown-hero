@@ -6,8 +6,8 @@ cd "$(dirname "${BASH_SOURCE[0]}")"
 export CARGO_TARGET_DIR="$PWD/target"
 cargo build --release --locked
 
-package=markdown-viewer
-app_id=local.MarkdownViewer
+package=markdown-hero
+app_id=local.MarkdownHero
 version=$(cargo pkgid | sed 's/.*[#@]//')
 arch=$(dpkg --print-architecture)
 maintainer="$(git config user.name || echo unknown) <$(git config user.email || echo unknown@localhost)>"
@@ -30,6 +30,7 @@ shlibs=$(cd "$out" && dpkg-shlibdeps -O "root/usr/bin/$package")
 depends=$(sed -n 's/^shlibs:Depends=//p' <<< "$shlibs")
 [[ -n $depends ]] || { echo "Could not determine dependencies" >&2; exit 1; }
 
+# The package was called markdown-viewer up to version 1.10.0.
 install -d -m755 "$root/DEBIAN"
 cat > "$root/DEBIAN/control" <<CONTROL
 Package: $package
@@ -38,6 +39,9 @@ Architecture: $arch
 Maintainer: $maintainer
 Installed-Size: $(du -sk "$root/usr" | cut -f1)
 Depends: $depends, librsvg2-common
+Conflicts: markdown-viewer
+Replaces: markdown-viewer
+Provides: markdown-viewer
 Section: text
 Priority: optional
 Description: View, edit and print Markdown and text files
