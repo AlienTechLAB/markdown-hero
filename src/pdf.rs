@@ -2,8 +2,9 @@
 
 use gtk::glib::{self, translate::*};
 use gtk::{cairo, prelude::*};
-use std::ffi::{c_char, c_int, c_void};
-use std::ptr;
+use std::cell::OnceCell;
+use std::ffi::{c_char, c_int, c_uint, c_void};
+use std::{ptr, slice};
 
 // Declared by hand for the same reason as in webkit.rs: building does not
 // require the libpoppler-glib-dev package.
@@ -20,12 +21,55 @@ unsafe extern "C" {
         index: c_int,
     ) -> *mut glib::gobject_ffi::GObject;
     fn poppler_page_get_size(page: *mut c_void, width: *mut f64, height: *mut f64);
+    fn poppler_page_get_text_layout(
+        page: *mut c_void,
+        rectangles: *mut *mut Rectangle,
+        count: *mut c_uint,
+    ) -> glib::ffi::gboolean;
+    fn poppler_page_get_text_attributes(page: *mut c_void) -> *mut glib::ffi::GList;
+    fn poppler_page_free_text_attributes(list: *mut glib::ffi::GList);
     fn poppler_page_render(page: *mut c_void, cr: *mut cairo::ffi::cairo_t);
+}
+
+/// An area in points from the top left of the page. This is a
+/// PopplerRectangle.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Rectangle {
+    pub x1: f64,
+    pub y1: f64,
+    pub x2: f64,
+    pub y2: f64,
+}
+
+impl Rectangle {
+    pub fn contains(&self, x: f64, y: f64) -> bool {
+        (self.x1..self.x2).contains(&x) && (self.y1..self.y2).contains(&y)
+    }
+}
+
+/// A PopplerTextAttributes.
+#[repr(C)]
+struct TextAttributes {
+    font_name: *mut c_char,
+    font_size: f64,
+    is_underlined: glib::ffi::gboolean,
+    color: [u16; 3],
+    /// The first and the last character.
+    start: c_int,
+    end: c_int,
+}
+
+/// A piece of text on one line.
+pub struct Text {
+    pub color: [u8; 3],
+    pub area: Rectangle,
 }
 
 /// One page, with its size in points.
 pub struct Page {
     page: glib::Object,
+    texts: OnceCell<Vec<Text>>,
     pub width: f64,
     pub height: f64,
 }
@@ -56,6 +100,7 @@ pub fn pages(data: Vec<u8>) -> Result<Vec<Page>, glib::Error> {
                 poppler_page_get_size(page.as_ptr().cast(), &mut width, &mut height);
                 Some(Page {
                     page,
+                    texts: OnceCell::new(),
                     width,
                     height,
                 })
@@ -66,6 +111,63 @@ pub fn pages(data: Vec<u8>) -> Result<Vec<Page>, glib::Error> {
 }
 
 impl Page {
+    /// The coloured pieces of text on the page. Black text is left out.
+    pub fn texts(&self) -> &[Text] {
+        self.texts.get_or_init(|| self.find_texts())
+    }
+
+    fn find_texts(&self) -> Vec<Text> {
+        let page: *mut c_void = self.page.as_ptr().cast();
+        let mut texts: Vec<Text> = Vec::new();
+        // SAFETY: the page is alive. Poppler returns an array with an area for
+        // each character and a list of attributes for ranges of characters.
+        // Both are freed after their last use.
+        unsafe {
+            let (mut areas, mut count) = (ptr::null_mut(), 0);
+            if poppler_page_get_text_layout(page, &mut areas, &mut count) == glib::ffi::GFALSE {
+                return texts;
+            }
+            let characters = slice::from_raw_parts(areas, count as usize);
+            let list = poppler_page_get_text_attributes(page);
+            let mut item = list;
+            while let Some(link) = item.as_ref() {
+                let attributes = &*link.data.cast::<TextAttributes>();
+                item = link.next;
+                let color = attributes
+                    .color
+                    .map(|channel| ((u32::from(channel) + 128) / 257) as u8);
+                let range = attributes.start as usize..=attributes.end as usize;
+                let Some(characters) = characters.get(range).filter(|_| color != [0; 3]) else {
+                    continue;
+                };
+                let mut is_first = true;
+                for area in characters {
+                    // Line breaks have no width.
+                    if area.x2 <= area.x1 {
+                        continue;
+                    }
+                    match texts.last_mut() {
+                        Some(last)
+                            if !is_first
+                                && last.area.y1 < area.y2
+                                && area.y1 < last.area.y2
+                                && area.x1 >= last.area.x1 =>
+                        {
+                            last.area.x2 = last.area.x2.max(area.x2);
+                            last.area.y1 = last.area.y1.min(area.y1);
+                            last.area.y2 = last.area.y2.max(area.y2);
+                        }
+                        _ => texts.push(Text { color, area: *area }),
+                    }
+                    is_first = false;
+                }
+            }
+            poppler_page_free_text_attributes(list);
+            glib::ffi::g_free(areas.cast());
+        }
+        texts
+    }
+
     /// Draws the page on white paper, one unit per point.
     pub fn render(&self, cr: &cairo::Context) -> Result<(), cairo::Error> {
         cr.set_source_rgb(1.0, 1.0, 1.0);

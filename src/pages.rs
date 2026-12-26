@@ -1,5 +1,6 @@
 //! Shows a document as sheets of paper, and as a list of thumbnails.
 
+use crate::links::Links;
 use crate::pdf::Page;
 use gtk::prelude::*;
 use gtk::{cairo, gdk, glib};
@@ -29,6 +30,9 @@ pub struct Pages {
     sheets: gtk::Box,
     scroller: gtk::ScrolledWindow,
     pages: RefCell<Vec<Rc<Page>>>,
+    links: RefCell<Rc<Links>>,
+    /// Called with the destination of a clicked link.
+    follow: Rc<dyn Fn(&str)>,
     zoom: Cell<f64>,
     thumbnails: RefCell<Vec<gtk::DrawingArea>>,
     thumbnail_width: Cell<i32>,
@@ -42,7 +46,8 @@ pub struct Pages {
 type Place = (usize, f64);
 
 impl Pages {
-    pub fn new() -> Rc<Self> {
+    /// Calls `follow` with the destination of each link the user clicks.
+    pub fn new(follow: impl Fn(&str) + 'static) -> Rc<Self> {
         let css = gtk::CssProvider::new();
         css.load_from_data(CSS.as_bytes())
             .expect("the style sheet is valid");
@@ -72,6 +77,8 @@ impl Pages {
             sheets,
             scroller,
             pages: RefCell::default(),
+            links: RefCell::default(),
+            follow: Rc::new(follow),
             zoom: Cell::new(1.0),
             thumbnails: RefCell::default(),
             thumbnail_width: Cell::new(THUMBNAIL_WIDTHS.0),
@@ -139,8 +146,9 @@ impl Pages {
     }
 
     /// Replaces the pages, staying at the same place if there were any.
-    pub fn show(&self, pages: Vec<Page>) {
+    pub fn show(&self, pages: Vec<Page>, links: Rc<Links>) {
         let place = self.place();
+        self.links.replace(links);
         self.pages.replace(pages.into_iter().map(Rc::new).collect());
         self.fill_list();
         self.fill_sheets(place);
@@ -152,10 +160,85 @@ impl Pages {
         self.fill_sheets(None);
     }
 
+    /// Scrolls to the element with an ID. Returns whether it was found.
+    pub fn scroll_to(&self, id: &str) -> bool {
+        let Some(color) = self.links.borrow().target(id) else {
+            return false;
+        };
+        let place = self
+            .pages
+            .borrow()
+            .iter()
+            .enumerate()
+            .find_map(|(index, page)| {
+                let text = page.texts().iter().find(|text| text.color == color)?;
+                // Leave a little space above.
+                Some((index, (text.area.y1 - 12.0) / page.height))
+            });
+        if place.is_some() {
+            self.target.set(place);
+            self.scroll_to_target();
+        }
+        place.is_some()
+    }
+
+    pub fn scroll_to_top(&self) {
+        self.target.set(Some((0, -1.0)));
+        self.scroll_to_target();
+    }
+
     pub fn set_zoom(&self, level: f64) {
         let place = self.place();
         self.zoom.set(level);
         self.fill_sheets(place);
+    }
+
+    /// The links that cannot be clicked.
+    #[cfg(test)]
+    pub fn missing_links(&self) -> Vec<String> {
+        let links = self.links.borrow().clone();
+        let pages = self.pages.borrow();
+        let is_missing = |link: &&String| {
+            let mut texts = pages.iter().flat_map(|page| page.texts());
+            !texts.any(|text| links.link(text.color) == Some(link))
+        };
+        links.all().iter().filter(is_missing).cloned().collect()
+    }
+
+    /// Clicks the first piece of text that belongs to a link.
+    #[cfg(test)]
+    pub fn click_link(&self, destination: &str) {
+        let links = self.links.borrow().clone();
+        let pages = self.pages.borrow().clone();
+        let (sheet, area) = pages
+            .iter()
+            .enumerate()
+            .find_map(|(index, page)| {
+                let mut texts = page.texts().iter();
+                let text = texts.find(|text| links.link(text.color) == Some(destination))?;
+                Some((self.sheets.children()[index].clone(), text.area))
+            })
+            .unwrap_or_else(|| {
+                let texts = pages[0].texts().iter().take(8);
+                let texts: Vec<_> = texts.map(|t| (t.color, links.link(t.color))).collect();
+                panic!("{destination} is not on the pages: {texts:?}")
+            });
+        let scale = self.scale();
+        for kind in [gdk::EventType::ButtonPress, gdk::EventType::ButtonRelease] {
+            let mut event = gdk::Event::new(kind);
+            // SAFETY: this type of event is a GdkEventButton, and it takes
+            // over the reference to the window.
+            unsafe {
+                use gtk::glib::translate::*;
+                let raw: *mut gdk::ffi::GdkEvent = event.to_glib_none_mut().0;
+                let raw: *mut gdk::ffi::GdkEventButton = raw.cast();
+                (*raw).window = sheet.window().unwrap().to_glib_full();
+                (*raw).x = (area.x1 + area.x2) / 2.0 * scale;
+                (*raw).y = (area.y1 + area.y2) / 2.0 * scale;
+                (*raw).button = gdk::BUTTON_PRIMARY;
+            }
+            sheet.event(&event);
+        }
     }
 
     /// The number of pages, the selected one and the scroll position.
@@ -237,6 +320,7 @@ impl Pages {
         let pages = self.pages.borrow();
         for (index, page) in pages.iter().enumerate() {
             let sheet = paper(page, index, self.scale(), &cache);
+            self.connect_links(&sheet, page);
             sheet.set_margin_start(GAP as i32);
             sheet.set_margin_end(GAP as i32);
             if index == 0 {
@@ -253,6 +337,58 @@ impl Pages {
         self.target.set(Some(place.unwrap_or((0, -1.0))));
         self.scroll_to_target();
         self.select_current();
+    }
+
+    /// Makes the links on a sheet work.
+    fn connect_links(&self, sheet: &gtk::DrawingArea, page: &Rc<Page>) {
+        sheet.add_events(
+            gdk::EventMask::POINTER_MOTION_MASK
+                | gdk::EventMask::BUTTON_PRESS_MASK
+                | gdk::EventMask::BUTTON_RELEASE_MASK,
+        );
+        let (links, page, scale) = (self.links.borrow().clone(), page.clone(), self.scale());
+        let link_at = Rc::new(move |(x, y): (f64, f64)| {
+            let (x, y) = (x / scale, y / scale);
+            let mut texts = page.texts().iter();
+            let link = texts.find_map(|text| {
+                let link = links.link(text.color)?;
+                text.area.contains(x, y).then_some(link)
+            });
+            link.map(str::to_owned)
+        });
+
+        let find = link_at.clone();
+        sheet.connect_motion_notify_event(move |sheet, event| {
+            let link = find(event.position());
+            if link.as_deref() != sheet.tooltip_text().as_deref() {
+                sheet.set_tooltip_text(link.as_deref());
+                let hand = link.and_then(|_| gdk::Cursor::from_name(&sheet.display(), "pointer"));
+                if let Some(window) = sheet.window() {
+                    window.set_cursor(hand.as_ref());
+                }
+            }
+            glib::Propagation::Proceed
+        });
+        // A click has to start and end on the same link.
+        let pressed = Rc::new(RefCell::new(None));
+        let (find, press) = (link_at.clone(), pressed.clone());
+        sheet.connect_button_press_event(move |_, event| {
+            let is_left = event.button() == gdk::BUTTON_PRIMARY;
+            press.replace(find(event.position()).filter(|_| is_left));
+            glib::Propagation::Proceed
+        });
+        let follow = self.follow.clone();
+        sheet.connect_button_release_event(move |_, event| {
+            let link = pressed.take();
+            if let Some(link) = link.filter(|_| event.button() == gdk::BUTTON_PRIMARY)
+                && link_at(event.position()).as_ref() == Some(&link)
+            {
+                // Following it may remove this sheet, so finish this first.
+                let follow = follow.clone();
+                glib::idle_add_local_once(move || follow(&link));
+            }
+            glib::Propagation::Proceed
+        });
     }
 
     /// The top and height of each sheet, in pixels.

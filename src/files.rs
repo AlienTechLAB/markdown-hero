@@ -43,7 +43,7 @@ pub fn image_type(path: &Path) -> Option<&'static str> {
     Some(image.1)
 }
 
-fn is_supported(path: &Path) -> bool {
+pub fn is_supported(path: &Path) -> bool {
     is_markdown(path) || image_type(path).is_some() || is_text(path)
 }
 

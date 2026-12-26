@@ -1,8 +1,9 @@
 [package]
 name = "markdown-viewer"
-version = "1.5.0"
+version = "1.5.1"
 edition = "2024"
 
 [dependencies]
 comrak = { version = "1.4.0", default-features = false }
 gtk = { version = "0.18", features = ["v3_24"] }
+glib = { version = "0.18", features = ["v2_66"] }

@@ -1,5 +1,6 @@
 //! Turns Markdown into a complete HTML page.
 
+use crate::links::{self, Links};
 use comrak::{Options, markdown_to_html};
 
 const CSS: &str = include_str!("style.css");
@@ -8,7 +9,9 @@ const CSS: &str = include_str!("style.css");
 ///
 /// Raw HTML is kept because many READMEs rely on it. The page's content
 /// security policy, plus JavaScript being off in the web view, keeps it inert.
-pub fn document(markdown: &str) -> String {
+///
+/// Also returns the links, to find them on the printed pages.
+pub fn document(markdown: &str) -> (String, Links) {
     let mut options = Options::default();
     options.extension.table = true;
     options.extension.strikethrough = true;
@@ -19,7 +22,8 @@ pub fn document(markdown: &str) -> String {
     options.extension.header_id_prefix = Some(String::new());
     options.extension.front_matter_delimiter = Some("---".into());
     options.render.r#unsafe = true;
-    page(&markdown_to_html(markdown, &options))
+    let (html, links) = links::mark(&markdown_to_html(markdown, &options));
+    (page(&html), links)
 }
 
 /// A page holding a text file, given as HTML in light and in dark colours.
@@ -70,7 +74,7 @@ mod tests {
 
     #[test]
     fn renders_github_extensions() {
-        let html = document("| a |\n|---|\n| b |\n\n- [x] done\n\n~~old~~");
+        let (html, _) = document("| a |\n|---|\n| b |\n\n- [x] done\n\n~~old~~");
         assert!(html.contains("<table>"));
         assert!(html.contains("type=\"checkbox\""));
         assert!(html.contains("<del>old</del>"));
@@ -78,12 +82,18 @@ mod tests {
 
     #[test]
     fn headings_can_be_linked_to() {
-        assert!(document("## Getting Started").contains("id=\"getting-started\""));
+        let (html, links) = document("## Getting Started");
+        assert!(html.contains("id=\"getting-started\""));
+        assert!(links.target("getting-started").is_some());
     }
 
     #[test]
     fn front_matter_is_hidden() {
-        assert!(!document("---\ntitle: secret\n---\n\n# Hi").contains("secret"));
+        assert!(
+            !document("---\ntitle: secret\n---\n\n# Hi")
+                .0
+                .contains("secret")
+        );
     }
 
     #[test]

@@ -1,6 +1,7 @@
 mod editor;
 mod files;
 mod highlight;
+mod links;
 mod pages;
 mod pdf;
 mod render;
@@ -11,6 +12,7 @@ use editor::Editor;
 use files::Files;
 use gtk::prelude::*;
 use gtk::{gdk_pixbuf, gio, glib};
+use links::Links;
 use pages::Pages;
 use source::LineEnding;
 use std::cell::{Cell, RefCell};
@@ -91,10 +93,15 @@ struct Viewer {
     zoom_label: gtk::Label,
     /// Counts page layouts, to recognise outdated ones.
     layout: Cell<u32>,
+    is_laying_out: Cell<bool>,
     path: RefCell<Option<PathBuf>>,
     /// The file's contents when last read or written.
     on_disk: RefCell<Vec<u8>>,
     line_ending: Cell<LineEnding>,
+    /// The links in the preview.
+    links: RefCell<Rc<Links>>,
+    /// The ID of the element to scroll to once the preview is ready.
+    fragment: RefCell<Option<String>>,
     /// Whether the text has changed since the preview was rendered.
     stale: Cell<bool>,
 }
@@ -174,16 +181,22 @@ impl Viewer {
         header.pack_end(&zoom);
 
         let web = WebView::new();
-        let pages = Pages::new();
+        // The viewer does not exist yet, but it does once the user does something.
+        let created = Rc::new(RefCell::new(Weak::<Self>::new()));
+        let viewer = created.clone();
+        let pages = Pages::new(move |link| {
+            let viewer = viewer.borrow().upgrade();
+            if let Some(viewer) = viewer {
+                viewer.follow(link);
+            }
+        });
         let editor = Editor::new();
         let stack = gtk::Stack::new();
         stack.add(web.widget());
         stack.add(pages.sheets());
         stack.add(editor.widget());
 
-        // The viewer does not exist yet, but it does once a file is picked.
-        let picked = Rc::new(RefCell::new(Weak::<Self>::new()));
-        let viewer = picked.clone();
+        let viewer = created.clone();
         let files = Files::new(move |path| {
             let viewer = viewer.borrow().upgrade();
             if let Some(viewer) = viewer {
@@ -234,12 +247,15 @@ impl Viewer {
             ),
             zoom_label,
             layout: Cell::new(0),
+            is_laying_out: Cell::new(false),
             path: RefCell::new(None),
             on_disk: RefCell::default(),
             line_ending: Cell::default(),
+            links: RefCell::default(),
+            fragment: RefCell::default(),
             stale: Cell::new(false),
         });
-        picked.replace(Rc::downgrade(&viewer));
+        created.replace(Rc::downgrade(&viewer));
         viewer.add_actions();
 
         let weak = Rc::downgrade(&viewer);
@@ -450,8 +466,65 @@ impl Viewer {
     /// Opens a file in the preview, unless the user wants to keep unsaved
     /// changes to the current one.
     fn open(&self, path: &Path) {
+        self.open_at(path, None);
+    }
+
+    /// Opens a file and scrolls to the element with an ID.
+    fn open_at(&self, path: &Path, fragment: Option<&str>) {
         if self.confirm_unsaved() && self.load(path) {
+            self.fragment.replace(fragment.map(str::to_owned));
             self.set_editing(false);
+        }
+    }
+
+    /// Follows a link as written in the document.
+    fn follow(&self, link: &str) {
+        let base = match self.path.borrow().as_deref() {
+            Some(path) => gio::File::for_path(path).uri(),
+            None => return,
+        };
+        match glib::Uri::resolve_relative(Some(&base), link, glib::UriFlags::PARSE_RELAXED) {
+            Ok(uri) => self.open_link(&uri),
+            Err(error) => self.show_error(&format!("Could not open {link}: {error}")),
+        }
+    }
+
+    /// Opens the address of a link, in this window if it is a file that can be
+    /// shown here.
+    fn open_link(&self, uri: &str) {
+        let (address, fragment) = match uri.split_once('#') {
+            Some((address, fragment)) => (address, Some(fragment)),
+            None => (uri, None),
+        };
+        let fragment = fragment.map(|fragment| {
+            glib::Uri::unescape_string(fragment, None::<&str>)
+                .map_or_else(|| fragment.to_owned(), Into::into)
+        });
+        let path = gio::File::for_uri(address).path();
+        if let Some(path) = path.filter(|_| address.starts_with("file:")) {
+            if self.path.borrow().as_deref() == Some(&path) {
+                // Without a known element, this goes to the top like a browser.
+                if !fragment.is_some_and(|id| self.pages.scroll_to(&id)) {
+                    self.pages.scroll_to_top();
+                }
+                return;
+            }
+            if !path.exists() {
+                self.show_error(&format!("{} does not exist.", path.display()));
+                return;
+            }
+            if path.is_dir() {
+                self.open_folder(&path);
+                return;
+            }
+            if files::is_supported(&path) {
+                self.open_at(&path, fragment.as_deref());
+                return;
+            }
+        }
+        let time = gtk::current_event_time();
+        if let Err(error) = gtk::show_uri_on_window(Some(&self.window), uri, time) {
+            self.show_error(&format!("Could not open {uri}: {error}"));
         }
     }
 
@@ -579,6 +652,11 @@ impl Viewer {
         }
         let layout = self.layout.get() + 1;
         self.layout.set(layout);
+        // WebKit cannot print twice at the same time. The running layout is now
+        // outdated, and starts this one when it is done.
+        if self.is_laying_out.replace(true) {
+            return;
+        }
         // The runtime directory is private to the user.
         let name = format!(
             "markdown-viewer-{}-{}.pdf",
@@ -591,15 +669,25 @@ impl Viewer {
             let data = std::fs::read(&file);
             // It does not exist if printing failed.
             let _ = std::fs::remove_file(&file);
-            let Some(viewer) = weak.upgrade().filter(|v| v.layout.get() == layout) else {
+            let Some(viewer) = weak.upgrade() else {
                 return;
             };
+            viewer.is_laying_out.set(false);
+            if viewer.layout.get() != layout {
+                viewer.lay_out_pages();
+                return;
+            }
             let pages = result
                 .map_err(|error| error.to_string())
                 .and_then(|()| data.map_err(|error| error.to_string()))
                 .and_then(|data| pdf::pages(data).map_err(|error| error.to_string()));
             match pages {
-                Ok(pages) => viewer.pages.show(pages),
+                Ok(pages) => {
+                    viewer.pages.show(pages, viewer.links.borrow().clone());
+                    if let Some(id) = viewer.fragment.take() {
+                        viewer.pages.scroll_to(&id);
+                    }
+                }
                 Err(error) => {
                     viewer.pages.clear();
                     viewer.paged.set_state(&false.to_variant());
@@ -636,6 +724,7 @@ impl Viewer {
         let Some(path) = path.as_deref() else {
             return;
         };
+        let mut links = Links::default();
         let html = if let Some(media_type) = files::image_type(path) {
             render::image(&self.on_disk.borrow(), media_type)
         } else {
@@ -645,7 +734,9 @@ impl Viewer {
                 String::from_utf8_lossy(&self.on_disk.borrow()).into_owned()
             };
             if files::is_markdown(path) {
-                render::document(&text)
+                let html;
+                (html, links) = render::document(&text);
+                html
             } else {
                 render::source(
                     &highlight::html(&text, path, false),
@@ -653,7 +744,13 @@ impl Viewer {
                 )
             }
         };
-        self.web.load_html(&html, &gio::File::for_path(path).uri());
+        self.links.replace(Rc::new(links));
+        let mut uri = gio::File::for_path(path).uri().to_string();
+        if let Some(id) = self.fragment.borrow().as_deref() {
+            // The web view scrolls there by itself.
+            uri = format!("{uri}#{}", glib::Uri::escape_string(id, None, false));
+        }
+        self.web.load_html(&html, &uri);
     }
 
     /// Shows in the title whether there are unsaved changes.
@@ -769,20 +866,10 @@ impl Viewer {
             return true;
         }
         if clicked {
-            match gio::File::for_uri(target).path() {
-                Some(path) if files::is_markdown(&path) => {
-                    // Opening may ask about unsaved changes, which has to wait
-                    // until the web view has its answer.
-                    let viewer = self.clone();
-                    glib::idle_add_local_once(move || viewer.open(&path));
-                }
-                _ => {
-                    let time = gtk::current_event_time();
-                    if let Err(error) = gtk::show_uri_on_window(Some(&self.window), uri, time) {
-                        self.show_error(&format!("Could not open {uri}: {error}"));
-                    }
-                }
-            }
+            // Opening may ask about unsaved changes, which has to wait until
+            // the web view has its answer.
+            let (viewer, uri) = (self.clone(), uri.to_owned());
+            glib::idle_add_local_once(move || viewer.open_link(&uri));
         }
         false
     }
@@ -1260,6 +1347,48 @@ mod tests {
         viewer.open(&path);
         settle();
         assert!(viewer.is_paged() && viewer.edit.is_enabled());
+
+        // Links on the pages.
+        let docs = tree.join("docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        let filler = "Some text.\n\n".repeat(150);
+        let contents = "1. [Part `two`](two%20b.md#far-żółw)\n2. [Script](../run)\n\
+                        3. [Folder](../Sub)\n4. ([Below](#below)),[x](y)\n\n";
+        let first = docs.join("contents.md");
+        let second = docs.join("two b.md");
+        std::fs::write(&first, format!("{contents}{filler}## Below\n\n{filler}")).unwrap();
+        std::fs::write(&second, format!("{filler}## Far żółw\n\n{filler}")).unwrap();
+        let open_first = || {
+            viewer.open(&first);
+            wait_for_pages(&viewer, |count| count > 1);
+            assert_eq!(viewer.pages.state().2, 0.0);
+            assert!(viewer.pages.missing_links().is_empty());
+        };
+        open_first();
+        viewer.pages.click_link("#below");
+        settle();
+        assert!(opened() == first && viewer.pages.state().2 > 1000.0);
+        viewer.open(&tree.join("b.md"));
+        wait_for_pages(&viewer, |count| count == 1);
+        open_first();
+        viewer
+            .pages
+            .click_link("two%20b.md#far-%C5%BC%C3%B3%C5%82w");
+        settle();
+        wait_for_pages(&viewer, |count| count > 1);
+        assert!(opened() == second && viewer.pages.state().2 > 1000.0);
+        assert_eq!(viewer.files.selected(), Some(second));
+        screenshot(&viewer.window, "links");
+        open_first();
+        viewer.pages.click_link("../run");
+        settle();
+        assert_eq!(opened(), tree.join("run"));
+        open_first();
+        viewer.pages.click_link("../Sub");
+        settle();
+        assert_eq!(viewer.files.root(), Some(tree.join("Sub")));
+        viewer.open(&path);
+        settle();
 
         // Files that cannot be saved faithfully are only shown.
         std::fs::write(&path, b"caf\xe9").unwrap();

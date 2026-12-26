@@ -49,6 +49,9 @@ body:has(> .source) { max-width: none; padding: 1rem; }
   /* There is no scrolling on paper, so long code lines have to wrap. */
   pre { white-space: pre-wrap; border: 1px solid var(--line); }
   h1, h2, h3, h4, h5, h6 { break-after: avoid; }
+  /* Barely visible differences that tell links apart, see links.rs. */
+  [style^="--mark:"] { color: var(--mark); }
+  [style*="--nudge"] { position: relative; top: calc(var(--nudge) * .8px); }
   .source pre { border: 0; font-size: 9pt; }
   tr, img { break-inside: avoid; }
   /* Fits on A4 and Letter. WebKit takes vh as 0 when printing. */
