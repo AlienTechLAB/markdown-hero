@@ -136,18 +136,10 @@ impl Viewer {
         travel.add(&back);
         travel.add(&forward);
 
-        let open = gtk::Button::with_label("Open");
-        open.set_tooltip_text(Some("Open a file or a folder (Ctrl+O)"));
-        open.set_action_name(Some("win.open"));
-
         let reload =
             gtk::Button::from_icon_name(Some("view-refresh-symbolic"), gtk::IconSize::Button);
         reload.set_tooltip_text(Some("Reload the file from disk (Ctrl+R or F5)"));
         reload.set_action_name(Some("win.reload"));
-
-        let edit = gtk::ToggleButton::with_label("Edit");
-        edit.set_tooltip_text(Some("Switch between editing and preview (Ctrl+E)"));
-        edit.set_action_name(Some("win.edit"));
 
         let paged = gtk::ToggleButton::with_label("Page View");
         paged.set_tooltip_text(Some(
@@ -174,10 +166,6 @@ impl Viewer {
         zoom.set_menu_model(Some(&levels));
         zoom.set_tooltip_text(Some("Zoom (Ctrl+Plus, Ctrl+Minus, Ctrl+0)"));
 
-        let save = gtk::Button::with_label("Save");
-        save.set_tooltip_text(Some("Save (Ctrl+S)"));
-        save.set_action_name(Some("win.save"));
-
         let print =
             gtk::Button::from_icon_name(Some("document-print-symbolic"), gtk::IconSize::Button);
         print.set_tooltip_text(Some("Print (Ctrl+P)"));
@@ -192,10 +180,7 @@ impl Viewer {
         header.set_title(Some(APP_NAME));
         header.pack_start(&show_sidebar);
         header.pack_start(&travel);
-        header.pack_start(&open);
         header.pack_start(&reload);
-        header.pack_start(&edit);
-        header.pack_start(&save);
         header.pack_end(&about);
         header.pack_end(&print);
         header.pack_end(&paged);
@@ -244,7 +229,10 @@ impl Viewer {
         window.set_default_size(1080, 1000);
         window.set_icon(icon(128).as_ref());
         window.set_titlebar(Some(&header));
-        window.add(&paned);
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        content.add(&gtk::MenuBar::from_model(&menu()));
+        content.pack_start(&paned, true, true, 0);
+        window.add(&content);
 
         let viewer = Rc::new(Self {
             window,
@@ -334,7 +322,7 @@ impl Viewer {
         viewer.web.load_html(
             &render::message(
                 "No document open",
-                "Press Open to choose a file or a folder.",
+                "Choose Open in the File menu, or press Ctrl+O.",
             ),
             "about:blank",
             None,
@@ -1033,6 +1021,46 @@ impl Viewer {
     }
 }
 
+/// The contents of the menu bar. GTK adds the keyboard shortcuts.
+fn menu() -> gio::Menu {
+    let menu = gio::Menu::new();
+    for (title, sections) in [
+        (
+            "_File",
+            &[
+                &[("_Open…", "win.open"), ("_Save", "win.save")][..],
+                &[("_Reload", "win.reload"), ("_Print…", "win.print")],
+                &[("_Close", "win.close")],
+            ][..],
+        ),
+        ("_Edit", &[&[("_Edit Document", "win.edit")]]),
+        (
+            "_View",
+            &[
+                &[("_Page View", "win.pages"), ("_Side Panel", "win.sidebar")],
+                &[
+                    ("Zoom _In", "win.zoom-in"),
+                    ("Zoom _Out", "win.zoom-out"),
+                    ("_Normal Size", "win.zoom-reset"),
+                ],
+                &[("_Back", "win.back"), ("_Forward", "win.forward")],
+            ],
+        ),
+        ("_Help", &[&[("_About", "win.about")]]),
+    ] {
+        let submenu = gio::Menu::new();
+        for items in sections {
+            let section = gio::Menu::new();
+            for (label, action) in *items {
+                section.append(Some(label), Some(action));
+            }
+            submenu.append_section(None, &section);
+        }
+        menu.append_submenu(Some(title), &submenu);
+    }
+    menu
+}
+
 /// The state of an on/off action.
 fn is_on(action: &gio::SimpleAction) -> bool {
     action.state().and_then(|s| s.get()).unwrap_or(false)
@@ -1208,6 +1236,34 @@ mod tests {
         settle();
         assert!(!viewer.is_editing() && !viewer.save.is_enabled());
 
+        // Every item in the menu bar has an action, and choosing one runs it.
+        let content = viewer.window.child().unwrap().downcast::<gtk::Box>();
+        let bar = content.unwrap().children().remove(0);
+        let titles = bar.downcast::<gtk::MenuBar>().unwrap().children();
+        let title = titles[1].downcast_ref::<gtk::MenuItem>().unwrap();
+        let submenu = title.submenu().unwrap().downcast::<gtk::Menu>().unwrap();
+        let edit = submenu.children().remove(0);
+        edit.downcast_ref::<gtk::MenuItem>().unwrap().activate();
+        settle();
+        assert!(viewer.is_editing());
+        run("edit");
+        let actions = viewer.window.list_actions();
+        let model = menu();
+        let mut items = 0;
+        for title in 0..model.n_items() {
+            let submenu = model.item_link(title, "submenu").unwrap();
+            for section in 0..submenu.n_items() {
+                let section = submenu.item_link(section, "section").unwrap();
+                for item in 0..section.n_items() {
+                    let action = section.item_attribute_value(item, "action", None).unwrap();
+                    let action = action.str().unwrap().strip_prefix("win.").unwrap();
+                    assert!(actions.iter().any(|name| name == action), "{action}");
+                    items += 1;
+                }
+            }
+        }
+        assert_eq!(items, 14);
+
         // Reloading picks up a change by another program.
         std::fs::write(&path, "# New\r\n").unwrap();
         run("reload");
@@ -1281,7 +1337,7 @@ mod tests {
         // Thumbnails follow the width of their panel, within limits.
         let before = viewer.pages.state();
         let resize = |width| {
-            let paned = viewer.window.child().unwrap();
+            let paned = viewer.sidebar.parent().unwrap();
             paned.downcast::<gtk::Paned>().unwrap().set_position(width);
             settle();
             viewer.pages.thumbnail_width()
