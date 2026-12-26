@@ -30,6 +30,7 @@ use pages::Pages;
 use search_panel::SearchPanel;
 use source::LineEnding;
 use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use webkit::{Position, WebView};
@@ -44,6 +45,8 @@ const SIDEBAR_WIDTH: i32 = 220;
 /// The answer of the button that opens a folder. GTK handles its own accepting
 /// answers, such as Apply, by going into the selected folder instead.
 const OPEN_FOLDER: gtk::ResponseType = gtk::ResponseType::Other(1);
+/// How many files to name when asking about unsaved changes.
+const MAX_NAMES: usize = 10;
 // Tabs in the side panel.
 const FILES_TAB: u32 = 0;
 const PAGES_TAB: u32 = 1;
@@ -58,6 +61,9 @@ fn main() -> glib::ExitCode {
             ("win.open", &["<Ctrl>o"]),
             ("win.open-folder", &["<Ctrl><Shift>o"]),
             ("win.save", &["<Ctrl>s"]),
+            ("win.save-all", &["<Ctrl><Shift>s"]),
+            ("win.undo", &["<Ctrl>z"]),
+            ("win.redo", &["<Ctrl><Shift>z", "<Ctrl>y"]),
             ("win.copy", &["<Ctrl>c"]),
             ("win.select-all", &["<Ctrl>a"]),
             ("win.find", &["<Ctrl>f"]),
@@ -116,6 +122,13 @@ enum Mode {
     Source,
 }
 
+/// A file with unsaved changes that is not shown at the moment.
+struct Unsaved {
+    document: editor::Document,
+    on_disk: Vec<u8>,
+    line_ending: LineEnding,
+}
+
 struct Viewer {
     this: Weak<Self>,
     window: gtk::ApplicationWindow,
@@ -143,6 +156,13 @@ struct Viewer {
     print: gio::SimpleAction,
     reload: gio::SimpleAction,
     save: gio::SimpleAction,
+    save_all: gio::SimpleAction,
+    undo: gio::SimpleAction,
+    redo: gio::SimpleAction,
+    /// Whether the formatted text was last changed by undoing (`false`) or
+    /// redoing (`true`), until that has been taken over.
+    undone: Cell<Option<bool>>,
+    unsaved: RefCell<BTreeMap<PathBuf, Unsaved>>,
     mode: Cell<Mode>,
     format_bar: Rc<FormatBar>,
     /// The document as it was when editing the formatted text began.
@@ -153,6 +173,7 @@ struct Viewer {
     is_sync_due: Cell<bool>,
     /// Edits the text of the file, rather than the formatted text.
     source: gio::SimpleAction,
+    source_button: gtk::ToggleButton,
     /// Edits the document in the way that suits it best.
     edit: gio::SimpleAction,
     /// Whether the preview is shown as printed pages.
@@ -164,6 +185,9 @@ struct Viewer {
     /// Counts page layouts, to recognise outdated ones.
     layout: Cell<u32>,
     is_laying_out: Cell<bool>,
+    /// Whether the web view still has to finish loading the preview. The pages
+    /// of the one before are not wanted any more.
+    is_rendering: Cell<bool>,
     path: RefCell<Option<PathBuf>>,
     /// The file's contents when last read or written.
     on_disk: RefCell<Vec<u8>>,
@@ -205,6 +229,46 @@ impl Viewer {
         reload.set_tooltip_text(Some("Reload the file from disk (Ctrl+R or F5)"));
         reload.set_action_name(Some("win.reload"));
 
+        let modes = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        modes.style_context().add_class("linked");
+        let [_, source_button] = [
+            (
+                "document-edit-symbolic",
+                "win.edit",
+                "Edit the document (Ctrl+E)",
+            ),
+            (
+                "format-text-plaintext-symbolic",
+                "win.source",
+                "Edit the raw Markdown text (Ctrl+Shift+E)",
+            ),
+        ]
+        .map(|(icon, action, tooltip)| {
+            let button = gtk::ToggleButton::new();
+            button.set_image(Some(&gtk::Image::from_icon_name(
+                Some(icon),
+                gtk::IconSize::Button,
+            )));
+            button.set_tooltip_text(Some(tooltip));
+            button.set_action_name(Some(action));
+            modes.add(&button);
+            button
+        });
+
+        let history = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        history.style_context().add_class("linked");
+        for (icon, action, tooltip) in [
+            ("edit-undo-symbolic", "win.undo", "Undo (Ctrl+Z)"),
+            ("edit-redo-symbolic", "win.redo", "Redo (Ctrl+Shift+Z)"),
+        ] {
+            let button = gtk::Button::from_icon_name(Some(icon), gtk::IconSize::Button);
+            button.set_tooltip_text(Some(tooltip));
+            // The text keeps the cursor.
+            button.set_focus_on_click(false);
+            button.set_action_name(Some(action));
+            history.add(&button);
+        }
+
         let paged = gtk::ToggleButton::with_label("Page View");
         paged.set_tooltip_text(Some("Show the preview as printed pages (F9)"));
         paged.set_action_name(Some("win.pages"));
@@ -239,6 +303,8 @@ impl Viewer {
         header.pack_start(&show_sidebar);
         header.pack_start(&travel);
         header.pack_start(&reload);
+        header.pack_start(&modes);
+        header.pack_start(&history);
         header.pack_end(&print);
         header.pack_end(&paged);
         header.pack_end(&zoom);
@@ -275,10 +341,8 @@ impl Viewer {
                 }
             },
             move || {
-                let viewer = other.borrow().upgrade()?;
-                let path = viewer.path.borrow().clone()?;
-                let text = viewer.editor.is_modified().then(|| viewer.editor.text())?;
-                Some((path, text))
+                let viewer = other.borrow().upgrade();
+                viewer.map_or_else(HashMap::new, |viewer| viewer.unsaved_texts())
             },
         );
         let sidebar = gtk::Notebook::new();
@@ -353,11 +417,17 @@ impl Viewer {
             print: gio::SimpleAction::new("print", None),
             reload: gio::SimpleAction::new("reload", None),
             save: gio::SimpleAction::new("save", None),
+            save_all: gio::SimpleAction::new("save-all", None),
+            undo: gio::SimpleAction::new("undo", None),
+            redo: gio::SimpleAction::new("redo", None),
+            undone: Cell::default(),
+            unsaved: RefCell::default(),
             mode: Cell::new(Mode::Preview),
             format_bar,
             formatted: RefCell::default(),
             is_formatted_ready: Cell::default(),
             is_sync_due: Cell::default(),
+            source_button,
             source: gio::SimpleAction::new_stateful("source", None, &false.to_variant()),
             edit: gio::SimpleAction::new_stateful("edit", None, &false.to_variant()),
             paged: gio::SimpleAction::new_stateful("pages", None, &true.to_variant()),
@@ -370,6 +440,7 @@ impl Viewer {
             zoom_label,
             layout: Cell::new(0),
             is_laying_out: Cell::new(false),
+            is_rendering: Cell::default(),
             path: RefCell::new(None),
             on_disk: RefCell::default(),
             line_ending: Cell::default(),
@@ -401,6 +472,7 @@ impl Viewer {
         let weak = Rc::downgrade(&viewer);
         viewer.web.connect_loaded(move || {
             if let Some(viewer) = weak.upgrade() {
+                viewer.is_rendering.set(false);
                 if viewer.mode.get() == Mode::Formatted {
                     viewer.start_formatted();
                 } else {
@@ -440,14 +512,14 @@ impl Viewer {
             glib::Propagation::Proceed
         });
         let weak = Rc::downgrade(&viewer);
-        viewer.editor.connect_modified_changed(move || {
+        viewer.editor.connect_state_changed(move || {
             if let Some(viewer) = weak.upgrade() {
                 viewer.update_modified();
             }
         });
         let weak = Rc::downgrade(&viewer);
         viewer.window.connect_delete_event(move |_, _| {
-            if weak.upgrade().is_none_or(|v| v.confirm_unsaved()) {
+            if weak.upgrade().is_none_or(|v| v.confirm_close()) {
                 glib::Propagation::Proceed
             } else {
                 glib::Propagation::Stop
@@ -481,7 +553,9 @@ impl Viewer {
         self.add_action(&self.replace, |v| v.open_find(true));
         self.print.set_enabled(false);
         self.reload.set_enabled(false);
-        self.save.set_enabled(false);
+        for action in [&self.save, &self.save_all, &self.undo, &self.redo] {
+            action.set_enabled(false);
+        }
         self.edit.set_enabled(false);
         self.source.set_enabled(false);
         self.paged.set_enabled(false);
@@ -490,15 +564,22 @@ impl Viewer {
         self.add_action(&self.save, |v| {
             v.save();
         });
+        self.add_action(&self.save_all, |v| {
+            v.save_all();
+        });
+        self.add_action(&self.undo, |v| v.undo(false));
+        self.add_action(&self.redo, |v| v.undo(true));
         self.add_action(&self.edit, |v| {
-            let is_markdown = v.path.borrow().as_deref().is_some_and(files::is_markdown);
-            v.set_mode(match v.mode.get() {
-                Mode::Preview if is_markdown => Mode::Formatted,
-                Mode::Preview => Mode::Source,
-                _ => Mode::Preview,
+            let mode = v.best_mode();
+            v.set_mode(if v.mode.get() == mode {
+                Mode::Preview
+            } else {
+                mode
             });
         });
-        self.add_action(&self.source, |v| v.set_editing(!v.is_editing()));
+        self.add_action(&self.source, |v| {
+            v.set_editing(v.mode.get() != Mode::Source)
+        });
         self.add_action(&self.paged, |v| v.set_paged(!v.is_paged()));
         self.add_action(&self.show_sidebar, |v| {
             v.set_sidebar(!is_on(&v.show_sidebar));
@@ -724,8 +805,55 @@ impl Viewer {
             (Some(document), Some(records)) if document.id() == id => document.assemble(records),
             _ => return false,
         };
-        self.editor.change(&text);
+        let undone = self.undone.take();
+        if !undone.is_some_and(|redo| self.editor.undo_to(&text, redo)) {
+            self.editor.change(&text);
+        }
+        if self.editor.is_modified()
+            && source::encode(&text, self.line_ending.get()) == *self.on_disk.borrow()
+        {
+            self.editor.set_unmodified();
+        }
         true
+    }
+
+    /// Undoes the last change to the text in any view, or redoes it.
+    fn undo(&self, redo: bool) {
+        if self.mode.get() != Mode::Formatted {
+            self.editor.undo(redo);
+            if self.mode.get() == Mode::Preview {
+                self.set_mode(Mode::Preview);
+            }
+            return;
+        }
+        let Some((id, _)) = self.changes() else {
+            return;
+        };
+        let (name, command) = if redo {
+            ("redo", c"Redo")
+        } else {
+            ("undo", c"Undo")
+        };
+        let weak = self.this.clone();
+        let script = format!("document.queryCommandEnabled('{name}') + ''");
+        self.web.read(&script, move |is_enabled| {
+            let Some(viewer) = weak.upgrade() else {
+                return;
+            };
+            if viewer.changes().is_none_or(|(now, _)| now != id) {
+                return;
+            }
+            if is_enabled.as_deref() == Some("true") {
+                viewer.web.execute(command);
+                viewer.undone.set(Some(redo));
+                viewer.sync_soon();
+            } else if viewer.sync() && viewer.editor.can_undo(redo) {
+                // The page only knows about changes since it was loaded.
+                viewer.editor.undo(redo);
+                viewer.is_formatted_ready.set(false);
+                viewer.show_formatted(Mode::Formatted);
+            }
+        });
     }
 
     /// Looks for changes to the formatted text a little later.
@@ -794,8 +922,6 @@ impl Viewer {
                 };
                 web.run(&INDENT.replace("COMMAND", command));
             }
-            Format::Undo => web.execute(c"Undo"),
-            Format::Redo => web.execute(c"Redo"),
         }
         web.widget().grab_focus();
         self.sync_soon();
@@ -861,9 +987,14 @@ impl Viewer {
             keyval if modifiers == control || modifiers == control | Modifiers::SHIFT_MASK => {
                 let is_shifted = modifiers != control;
                 match keyval.to_lower().to_unicode() {
-                    Some('z') if is_shifted => Format::Redo,
-                    Some('z') => Format::Undo,
-                    Some('y') if !is_shifted => Format::Redo,
+                    Some('z') => {
+                        self.undo(is_shifted);
+                        return true;
+                    }
+                    Some('y') if !is_shifted => {
+                        self.undo(true);
+                        return true;
+                    }
                     Some('b') if !is_shifted => Format::Bold,
                     Some('i') if !is_shifted => Format::Italic,
                     Some('k') if !is_shifted => Format::Link,
@@ -939,7 +1070,7 @@ impl Viewer {
         let is_open = self.path.borrow().as_deref() == Some(path);
         if !is_open {
             self.open(path);
-            // The user may have kept the old file.
+            // It may not have been possible to read it.
             if self.path.borrow().as_deref() != Some(path) {
                 return;
             }
@@ -1155,8 +1286,7 @@ impl Viewer {
         if self.path.borrow().as_deref() != Some(path) {
             self.open(path);
         }
-        // The user may have kept the old file, or it may be the only one that
-        // could be read.
+        // The old file may be the only one that could be read.
         match self.path.borrow().as_deref() {
             Some(path) => self.files.show(path),
             None => self.files.unselect(),
@@ -1169,8 +1299,8 @@ impl Viewer {
         self.sidebar.set_visible(shown);
     }
 
-    /// Opens a file in the preview, unless the user wants to keep unsaved
-    /// changes to the current one.
+    /// Opens a file in the preview. Unsaved changes to the current one are
+    /// kept for later.
     fn open(&self, path: &Path) {
         self.open_at(path, None);
     }
@@ -1178,7 +1308,7 @@ impl Viewer {
     /// Opens a file and scrolls to the element with an ID.
     fn open_at(&self, path: &Path, fragment: Option<&str>) {
         let from = self.here();
-        if self.confirm_unsaved() && self.load(path) {
+        if self.switch(path) {
             if let Some(from) = from.filter(|from| from.path != path) {
                 self.leave(from);
             }
@@ -1238,10 +1368,7 @@ impl Viewer {
             // Otherwise it might look as if nothing happened.
             self.paged.set_state(&entry.paged.to_variant());
         } else {
-            if !self.confirm_unsaved() {
-                return;
-            }
-            if !self.load(&entry.path) {
+            if !self.switch(&entry.path) {
                 // Do not get stuck at a file that is gone.
                 self.history.skip(direction);
                 self.update_history();
@@ -1333,9 +1460,23 @@ impl Viewer {
         }
     }
 
-    /// Reads a file into the editor. Returns whether that worked.
+    /// Changes to another file. Returns whether that worked.
+    fn switch(&self, path: &Path) -> bool {
+        if !self.sync() {
+            self.show_error("Could not read the changes. Please try again.");
+            return false;
+        }
+        let is_open = self.path.borrow().as_deref() == Some(path);
+        // Opening a file again must not lose changes either.
+        is_open && self.editor.is_modified() || self.load(path)
+    }
+
+    /// Reads a file into the editor, unless there are unsaved changes to it from
+    /// before. Returns whether that worked.
     fn load(&self, path: &Path) -> bool {
+        let kept = self.unsaved.borrow_mut().remove(path);
         let bytes = match std::fs::read(path) {
+            _ if kept.is_some() => Vec::new(),
             Ok(bytes) => bytes,
             Err(error) => {
                 self.show_error(&format!("Could not open {}: {error}", path.display()));
@@ -1360,12 +1501,14 @@ impl Viewer {
             Some(_) => None,
             None => source::decode(&bytes),
         };
+        let is_text = kept.is_some() || decoded.is_some();
         self.reload.set_enabled(true);
         self.formatted.take();
         self.is_formatted_ready.set(false);
-        self.edit.set_enabled(decoded.is_some());
-        self.source.set_enabled(decoded.is_some());
-        let (text, line_ending) = decoded.unwrap_or_default();
+        self.edit.set_enabled(is_text);
+        self.source.set_enabled(is_text);
+        // Other files only have one way of editing.
+        self.source_button.set_visible(files::is_markdown(path));
         let previous = self.path.replace(Some(path.to_owned()));
         if previous.as_deref() != Some(path) {
             self.pages.clear();
@@ -1376,9 +1519,27 @@ impl Viewer {
         if previous.is_none() {
             self.set_sidebar(true);
         }
-        self.on_disk.replace(bytes);
-        self.line_ending.set(line_ending);
-        self.editor.load(&text, path);
+        let was_modified = self.editor.is_modified();
+        let (document, on_disk, line_ending) = match kept {
+            Some(kept) => (
+                self.editor.show(kept.document),
+                kept.on_disk,
+                kept.line_ending,
+            ),
+            None => {
+                let (text, line_ending) = decoded.unwrap_or_default();
+                (self.editor.load(&text, path), bytes, line_ending)
+            }
+        };
+        let old = Unsaved {
+            document,
+            on_disk: self.on_disk.replace(on_disk),
+            line_ending: self.line_ending.replace(line_ending),
+        };
+        if let Some(previous) = previous.filter(|previous| was_modified && previous != path) {
+            self.unsaved.borrow_mut().insert(previous, old);
+        }
+        self.undone.take();
         self.stale.set(true);
 
         let folder = path.parent().unwrap_or(Path::new(""));
@@ -1396,29 +1557,84 @@ impl Viewer {
             self.show_error("Could not read the changes. Please try to save again.");
             return false;
         }
-        // A missing file is simply written again.
-        if std::fs::read(&path).is_ok_and(|bytes| bytes != *self.on_disk.borrow())
-            && !self.confirm_overwrite()
-        {
-            return false;
-        }
+        let on_disk = self.on_disk.borrow().clone();
         let bytes = source::encode(&self.editor.text(), self.line_ending.get());
-        // This replaces the file in one step, so a failure cannot truncate it.
-        let result = gio::File::for_path(&path).replace_contents(
-            &bytes,
-            None,
-            false,
-            gio::FileCreateFlags::NONE,
-            gio::Cancellable::NONE,
-        );
-        if let Err(error) = result {
-            self.show_error(&format!("Could not save {}: {error}", path.display()));
+        if !self.write(&path, &on_disk, &bytes) {
             return false;
         }
         self.on_disk.replace(bytes);
         self.editor.set_unmodified();
         self.search_panel.start();
         true
+    }
+
+    /// Saves all files with unsaved changes. Returns whether that worked.
+    fn save_all(&self) -> bool {
+        let mut is_done = self.sync();
+        if self.editor.is_modified() || !is_done {
+            is_done = self.save();
+        }
+        let paths: Vec<PathBuf> = self.unsaved.borrow().keys().cloned().collect();
+        for path in paths {
+            let (on_disk, bytes) = match self.unsaved.borrow().get(&path) {
+                Some(unsaved) => (
+                    unsaved.on_disk.clone(),
+                    source::encode(&unsaved.document.text(), unsaved.line_ending),
+                ),
+                None => continue,
+            };
+            if self.write(&path, &on_disk, &bytes) {
+                self.unsaved.borrow_mut().remove(&path);
+            } else {
+                is_done = false;
+            }
+        }
+        self.update_modified();
+        self.search_panel.start();
+        is_done
+    }
+
+    /// Writes a file, unless another program has changed it and the user does
+    /// not want to overwrite that. Returns whether it was written.
+    fn write(&self, path: &Path, on_disk: &[u8], bytes: &[u8]) -> bool {
+        // A missing file is simply written again.
+        if std::fs::read(path).is_ok_and(|bytes| bytes != on_disk) && !self.confirm_overwrite(path)
+        {
+            return false;
+        }
+        // This replaces the file in one step, so a failure cannot truncate it.
+        let result = gio::File::for_path(path).replace_contents(
+            bytes,
+            None,
+            false,
+            gio::FileCreateFlags::NONE,
+            gio::Cancellable::NONE,
+        );
+        let is_written = result.is_ok();
+        if let Err(error) = result {
+            self.show_error(&format!("Could not save {}: {error}", path.display()));
+        }
+        is_written
+    }
+
+    /// The texts of all files with unsaved changes.
+    fn unsaved_texts(&self) -> HashMap<PathBuf, String> {
+        let unsaved = self.unsaved.borrow();
+        let kept = unsaved
+            .iter()
+            .map(|(path, unsaved)| (path.clone(), unsaved.document.text()));
+        let current = self.path.borrow().clone();
+        let current = current.filter(|_| self.editor.is_modified());
+        kept.chain(current.map(|path| (path, self.editor.text())))
+            .collect()
+    }
+
+    /// The files with unsaved changes.
+    fn unsaved_files(&self) -> Vec<PathBuf> {
+        let current = self.path.borrow().clone();
+        let current = current.filter(|_| self.editor.is_modified());
+        let unsaved = self.unsaved.borrow();
+        current.into_iter().chain(unsaved.keys().cloned()).collect()
     }
 
     fn is_editing(&self) -> bool {
@@ -1478,6 +1694,10 @@ impl Viewer {
                 return;
             };
             viewer.is_laying_out.set(false);
+            if viewer.is_rendering.get() {
+                // This starts again once it has been loaded.
+                return;
+            }
             let step = viewer.waiting_step.take().unwrap_or(Step::Stay);
             if viewer.layout.get() != layout {
                 viewer.lay_out_pages();
@@ -1517,6 +1737,20 @@ impl Viewer {
         self.set_mode(if editing { Mode::Source } else { Mode::Preview });
     }
 
+    /// The way of editing that suits the document best.
+    fn best_mode(&self) -> Mode {
+        if self
+            .path
+            .borrow()
+            .as_deref()
+            .is_some_and(files::is_markdown)
+        {
+            Mode::Formatted
+        } else {
+            Mode::Source
+        }
+    }
+
     fn set_mode(&self, mode: Mode) {
         if self.formatted.borrow().is_some() {
             if !self.sync() {
@@ -1532,7 +1766,8 @@ impl Viewer {
             self.stale.set(true);
         }
         let editing = mode != Mode::Preview;
-        self.edit.set_state(&editing.to_variant());
+        self.edit
+            .set_state(&(mode == self.best_mode()).to_variant());
         self.source.set_state(&(mode == Mode::Source).to_variant());
         // Printing uses the preview, which may be out of date while editing.
         self.print.set_enabled(!editing);
@@ -1543,6 +1778,7 @@ impl Viewer {
         self.replace.set_enabled(self.edit.is_enabled());
         self.find_bar.set_editable(self.edit.is_enabled());
         self.format_bar.set_visible(mode == Mode::Formatted);
+        self.update_undo();
         if mode != Mode::Source {
             self.find_bar.set_replacing(false);
         }
@@ -1617,6 +1853,7 @@ impl Viewer {
             // The web view scrolls there by itself.
             uri = format!("{uri}#{}", glib::Uri::escape_string(id, None, false));
         }
+        self.is_rendering.set(true);
         self.web.load_html(&html, &uri, self.scroll.take());
     }
 
@@ -1624,15 +1861,26 @@ impl Viewer {
     fn update_modified(&self) {
         let modified = self.editor.is_modified();
         self.save.set_enabled(modified);
+        let unsaved = self.unsaved_files();
+        self.save_all.set_enabled(!unsaved.is_empty());
+        self.files.set_changed(unsaved.into_iter().collect());
+        self.update_undo();
         let title = format!("{}{}", if modified { "● " } else { "" }, self.file_name());
         self.header.set_title(Some(&title));
         self.window.set_title(&title);
     }
 
+    fn update_undo(&self) {
+        // The page has its own history, too.
+        let is_formatted = self.mode.get() == Mode::Formatted;
+        for (action, redo) in [(&self.undo, false), (&self.redo, true)] {
+            let is_possible = is_formatted || self.editor.can_undo(redo);
+            action.set_enabled(self.edit.is_enabled() && is_possible);
+        }
+    }
+
     fn file_name(&self) -> String {
-        let path = self.path.borrow();
-        let name = path.as_deref().and_then(Path::file_name);
-        name.unwrap_or_default().to_string_lossy().into_owned()
+        self.path.borrow().as_deref().map_or_else(String::new, name)
     }
 
     fn set_zoom(&self, level: f64) {
@@ -1644,8 +1892,49 @@ impl Viewer {
         self.zoom_label.set_text(&format!("{percent}%"));
     }
 
-    /// Offers to save unsaved changes. Returns whether to go ahead with
-    /// something that would lose them.
+    /// Offers to save the unsaved changes to all files. Returns whether to go
+    /// ahead with closing the window.
+    fn confirm_close(&self) -> bool {
+        self.sync();
+        let files = self.unsaved_files();
+        if files.is_empty() {
+            return true;
+        }
+        let (question, save) = match &files[..] {
+            [file] => (format!("Save changes to {}?", name(file)), "Save"),
+            _ => (
+                format!("Save changes to {} files?", files.len()),
+                "Save All",
+            ),
+        };
+        let mut details = "Your changes will be lost if you don't save them.".to_owned();
+        if files.len() > 1 {
+            details += "\n";
+            for file in files.iter().take(MAX_NAMES) {
+                details += &format!("\n{}", name(file));
+            }
+            if files.len() > MAX_NAMES {
+                details += "\n…";
+            }
+        }
+        let response = self.ask(
+            &question,
+            &details,
+            &[
+                ("Don't Save", gtk::ResponseType::No),
+                ("Cancel", gtk::ResponseType::Cancel),
+                (save, gtk::ResponseType::Yes),
+            ],
+        );
+        match response {
+            gtk::ResponseType::Yes => self.save_all(),
+            gtk::ResponseType::No => true,
+            _ => false,
+        }
+    }
+
+    /// Offers to save unsaved changes to the current file. Returns whether to
+    /// go ahead with something that would lose them.
     fn confirm_unsaved(&self) -> bool {
         self.sync();
         if !self.editor.is_modified() {
@@ -1667,9 +1956,9 @@ impl Viewer {
         }
     }
 
-    fn confirm_overwrite(&self) -> bool {
+    fn confirm_overwrite(&self, path: &Path) -> bool {
         let response = self.ask(
-            &format!("{} has changed on disk", self.file_name()),
+            &format!("{} has changed on disk", name(path)),
             "Another program changed the file. Saving will overwrite those changes.",
             &[
                 ("Overwrite", gtk::ResponseType::Yes),
@@ -1826,6 +2115,12 @@ const INDENT: &str = "(() => {
         document.execCommand('insertText', false, '\\t');
 })()";
 
+/// The name of a file without its folder.
+fn name(path: &Path) -> String {
+    let name = path.file_name().unwrap_or_default();
+    name.to_string_lossy().into_owned()
+}
+
 /// The contents of the menu bar. GTK adds the keyboard shortcuts.
 fn menu() -> gio::Menu {
     let menu = gio::Menu::new();
@@ -1837,6 +2132,7 @@ fn menu() -> gio::Menu {
                     ("_Open…", "win.open"),
                     ("Open _Folder…", "win.open-folder"),
                     ("_Save", "win.save"),
+                    ("Save _All", "win.save-all"),
                 ][..],
                 &[("_Reload", "win.reload"), ("_Print…", "win.print")],
                 &[("_Close", "win.close")],
@@ -1845,6 +2141,7 @@ fn menu() -> gio::Menu {
         (
             "_Edit",
             &[
+                &[("_Undo", "win.undo"), ("_Redo", "win.redo")],
                 &[("_Copy", "win.copy"), ("Select _All", "win.select-all")],
                 &[
                     ("_Find…", "win.find"),
@@ -2087,7 +2384,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(items, 23);
+        assert_eq!(items, 26);
 
         // Reloading picks up a change by another program.
         std::fs::write(&path, "# New\r\n").unwrap();
@@ -2315,18 +2612,19 @@ mod tests {
             ]
         );
         assert_eq!(viewer.files.selected(), Some(opened()));
-        // Unsaved changes can be kept, which also keeps the selection.
+        // Unsaved changes are kept when opening another file.
         run("source");
         append("more");
-        let asked = answer(gtk::ResponseType::Cancel);
         viewer.files.click(&tree.join("b.md"));
-        assert!(asked.get() && viewer.is_editing());
-        assert_eq!(viewer.files.selected(), Some(tree.join("Sub/deep/c.md")));
+        settle();
+        assert_eq!(viewer.files.selected(), Some(tree.join("b.md")));
+        assert_eq!(viewer.files.changed(), [tree.join("Sub/deep/c.md")]);
         screenshot(&viewer.window, "files");
-        let asked = answer(gtk::ResponseType::No);
+        run("save-all");
+        assert!(viewer.files.changed().is_empty());
         viewer.files.click(&tree.join("pic.svg"));
         settle();
-        assert!(asked.get() && !viewer.edit.is_enabled() && !viewer.paged.is_enabled());
+        assert!(!viewer.edit.is_enabled() && !viewer.paged.is_enabled());
         assert_eq!(
             viewer.stack.visible_child().as_ref(),
             Some(viewer.web.widget())
@@ -2591,19 +2889,19 @@ mod tests {
         is_at(&second, far);
         run("back");
         is_at(&first, page);
-        // Unsaved changes can be kept.
+        // Unsaved changes are still there after coming back.
         run("source");
         append("more");
-        let asked = answer(gtk::ResponseType::Cancel);
         run("forward");
-        assert!(asked.get() && viewer.is_editing() && opened() == first);
-        let asked = answer(gtk::ResponseType::No);
-        run("forward");
-        assert!(asked.get());
         is_at(&second, far);
-        // A file that is gone does not get in the way.
+        assert!(!viewer.editor.is_modified());
         run("back");
         is_at(&first, page);
+        assert!(viewer.editor.is_modified() && viewer.editor.text().ends_with("more"));
+        run("undo");
+        is_at(&first, page);
+        assert!(!viewer.editor.is_modified());
+        // A file that is gone does not get in the way.
         std::fs::remove_file(&second).unwrap();
         let closed = answer(gtk::ResponseType::Close);
         run("forward");
@@ -3295,7 +3593,7 @@ mod tests {
         settle();
         assert_eq!(viewer.format_bar.state(), "p b");
         assert_ne!(text(), original);
-        viewer.apply(Format::Undo);
+        run("undo");
         settle();
         assert_eq!(text(), original);
         select("|inner");
@@ -3407,8 +3705,29 @@ mod tests {
         run("source");
         assert_eq!(viewer.view(), View::Editor);
         assert_eq!(viewer.editor.text(), expect("Last", "Very last"));
-        run("edit");
-        assert_eq!(viewer.view(), View::Pages);
+        // The buttons switch between both, and back to the preview.
+        let modes = viewer.source_button.parent().unwrap();
+        let buttons: Vec<gtk::ToggleButton> = modes
+            .downcast::<gtk::Box>()
+            .unwrap()
+            .children()
+            .into_iter()
+            .map(|button| button.downcast().unwrap())
+            .collect();
+        let pressed = || (buttons[0].is_active(), buttons[1].is_active());
+        assert_eq!(pressed(), (false, true));
+        settle();
+        screenshot(&viewer.window, "raw");
+        buttons[0].clicked();
+        wait_for_formatted(&viewer);
+        assert_eq!((viewer.view(), pressed()), (View::Formatted, (true, false)));
+        buttons[1].clicked();
+        settle();
+        assert_eq!((viewer.view(), pressed()), (View::Editor, (false, true)));
+        assert_eq!(viewer.editor.text(), expect("Last", "Very last"));
+        buttons[1].clicked();
+        settle();
+        assert_eq!((viewer.view(), pressed()), (View::Pages, (false, false)));
         wait_for_pages(&viewer, |count| count > 0);
         run("find");
         viewer.find_bar.fill("very last", "", "");
@@ -3435,6 +3754,140 @@ mod tests {
         run("close");
         settle();
         assert!(asked.get());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs a display"]
+    fn keeps_several_files() {
+        let (viewer, folder) = start("several");
+        let run = |name: &str| viewer.window.lookup_action(name).unwrap().activate(None);
+        let is_enabled = |name: &str| viewer.window.is_action_enabled(name);
+        let sub = folder.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let [one, two, code] = [
+            folder.join("one.md"),
+            sub.join("two.md"),
+            folder.join("x.py"),
+        ];
+        std::fs::write(&one, "# One\r\n\r\nFirst.\r\n").unwrap();
+        std::fs::write(&two, "# Two\n\nSecond.\n").unwrap();
+        std::fs::write(&code, "a = 1\n").unwrap();
+        let read = |path: &Path| std::fs::read_to_string(path).unwrap();
+        let text = || viewer.editor.text();
+        let replace = |old: &str, new: &str| {
+            select_text(&viewer, old);
+            type_text(&viewer, new);
+            settle();
+            assert!(viewer.sync());
+        };
+        let begin = || {
+            run("edit");
+            assert_eq!(wait_for_formatted(&viewer), 0);
+            settle();
+        };
+
+        viewer.open(&one);
+        settle();
+        assert!(
+            !["save", "save-all", "undo", "redo"]
+                .into_iter()
+                .any(is_enabled)
+        );
+        begin();
+        replace("First", "Changed");
+        assert_eq!(viewer.files.changed(), std::slice::from_ref(&one));
+        // Opening others does not ask, and nothing is written.
+        viewer.open(&two);
+        settle();
+        begin();
+        replace("Second", "Other");
+        viewer.open(&code);
+        settle();
+        run("source");
+        viewer.editor.change("a = 2\n");
+        assert_eq!(
+            viewer.files.changed(),
+            [&one, &two, &code].map(Clone::clone)
+        );
+        assert_eq!(read(&one), "# One\r\n\r\nFirst.\r\n");
+        // Opening a changed file again, or one that cannot be read, is safe.
+        viewer.open(&code);
+        assert_eq!(text(), "a = 2\n");
+        let closed = answer(gtk::ResponseType::Close);
+        viewer.open(&folder.join("none.md"));
+        settle();
+        assert!(closed.get() && text() == "a = 2\n");
+
+        // Undoing works after coming back, in every view.
+        viewer.open(&one);
+        settle();
+        let (first, changed) = ("# One\n\nFirst.\n", "# One\n\nChanged.\n");
+        assert_eq!(text(), changed);
+        assert!(is_enabled("save") && is_enabled("undo") && !is_enabled("redo"));
+        viewer.sidebar.set_current_page(Some(FILES_TAB));
+        wait_for_pages(&viewer, |count| count > 0);
+        screenshot(&viewer.window, "several");
+        run("undo");
+        settle();
+        assert_eq!(text(), first);
+        assert_eq!(viewer.files.changed(), [&two, &code].map(Clone::clone));
+        assert!(!is_enabled("save") && is_enabled("save-all") && is_enabled("redo"));
+        run("redo");
+        run("source");
+        run("undo");
+        assert_eq!(text(), first);
+        run("redo");
+        assert_eq!(text(), changed);
+        begin();
+        replace("Changed", "Again");
+        let again = "# One\n\nAgain.\n";
+        assert_eq!(text(), again);
+        let step = |name: &str, expected: &str| {
+            // Typing may be several steps.
+            for _ in 0..4 {
+                run(name);
+                settle();
+                wait_for_formatted(&viewer);
+                settle();
+                assert!(viewer.sync());
+                if text() == expected {
+                    return;
+                }
+            }
+            panic!("{name}: {:?}", text());
+        };
+        step("undo", changed);
+        step("undo", first);
+        assert!(!viewer.editor.is_modified());
+        assert_eq!(viewer.view(), View::Formatted);
+        step("redo", changed);
+        step("redo", again);
+
+        // Cancelling keeps everything open.
+        let asked = answer(gtk::ResponseType::Cancel);
+        run("close");
+        settle();
+        assert!(asked.get() && viewer.window.is_visible());
+        // Saving all only leaves out what the user wants to keep.
+        std::fs::write(&two, "elsewhere").unwrap();
+        let asked = answer(gtk::ResponseType::Cancel);
+        assert!(!viewer.save_all() && asked.get());
+        assert_eq!(read(&one), "# One\r\n\r\nAgain.\r\n");
+        assert_eq!(
+            (read(&two).as_str(), read(&code).as_str()),
+            ("elsewhere", "a = 2\n")
+        );
+        assert_eq!(viewer.files.changed(), std::slice::from_ref(&two));
+        std::fs::write(&two, "# Two\n\nSecond.\n").unwrap();
+        replace("Again", "End");
+        // Closing asks once, and saves all files.
+        let asked = answer(gtk::ResponseType::Yes);
+        run("close");
+        settle();
+        assert!(asked.get());
+        assert_eq!(read(&one), "# One\r\n\r\nEnd.\r\n");
+        assert_eq!(read(&two), "# Two\n\nOther.\n");
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

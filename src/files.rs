@@ -1,12 +1,13 @@
 //! A tree of the files in a folder. Folders are read when they are expanded,
 //! and then watched for changes.
 
+use crate::editor::is_dark;
 use gtk::glib::translate::*;
 use gtk::prelude::*;
 use gtk::{gio, glib, pango};
 use std::cell::RefCell;
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -129,6 +130,8 @@ pub struct Files {
     store: gtk::TreeStore,
     root: RefCell<Option<PathBuf>>,
     folders: RefCell<HashMap<PathBuf, Folder>>,
+    /// Files with unsaved changes.
+    changed: Rc<RefCell<HashSet<PathBuf>>>,
 }
 
 impl Files {
@@ -157,7 +160,32 @@ impl Files {
         TreeViewColumnExt::pack_start(&column, &name, true);
         TreeViewColumnExt::add_attribute(&column, &name, "text", NAME as i32);
         TreeViewColumnExt::add_attribute(&column, &name, "sensitive", ENABLED as i32);
+        // Files with unsaved changes are red, and so are the folders they are in.
+        let changed: Rc<RefCell<HashSet<PathBuf>>> = Rc::default();
+        let (paths, tree) = (changed.clone(), view.downgrade());
+        let color = move |_: &gtk::TreeViewColumn,
+                          name: &gtk::CellRenderer,
+                          model: &gtk::TreeModel,
+                          iter: &gtk::TreeIter| {
+            let is_changed = entry(model, iter)
+                .is_some_and(|entry| paths.borrow().iter().any(|p| p.starts_with(&entry.path)));
+            // Unlike the property for the colour, this also works when selected.
+            let attributes = pango::AttrList::new();
+            if is_changed {
+                let is_dark = tree.upgrade().is_some_and(|tree| is_dark(&tree));
+                let (red, other) = if is_dark {
+                    (0xffff, 0x6b6b)
+                } else {
+                    (0xd0d0, 0x0a0a)
+                };
+                attributes.insert(pango::AttrColor::new_foreground(red, other, other));
+            }
+            name.set_property("attributes", attributes);
+        };
+        TreeViewColumnExt::set_cell_data_func(&column, &name, Some(Box::new(color)));
         view.append_column(&column);
+        // The usual selection colour would make red names hard to read.
+        view.style_context().add_class("files");
         // Names are shortened to fit, so show them in full on hover.
         view.set_has_tooltip(true);
         view.connect_query_tooltip(|view, x, y, _, tooltip| {
@@ -184,6 +212,7 @@ impl Files {
             store,
             root: RefCell::default(),
             folders: RefCell::default(),
+            changed,
         });
         let weak = Rc::downgrade(&files);
         files.view.connect_test_expand_row(move |_, iter, _| {
@@ -210,6 +239,21 @@ impl Files {
 
     pub fn widget(&self) -> &gtk::Widget {
         self.scroller.upcast_ref()
+    }
+
+    /// Sets which files have unsaved changes.
+    pub fn set_changed(&self, changed: HashSet<PathBuf>) {
+        if *self.changed.borrow() != changed {
+            self.changed.replace(changed);
+            self.view.queue_draw();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn changed(&self) -> Vec<PathBuf> {
+        let mut changed: Vec<_> = self.changed.borrow().iter().cloned().collect();
+        changed.sort();
+        changed
     }
 
     pub fn focus(&self) {

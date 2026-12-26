@@ -20,8 +20,6 @@ pub enum Format {
     NumberedList,
     Indent,
     Outdent,
-    Undo,
-    Redo,
 }
 
 /// Kinds of paragraphs, with their HTML tags.
@@ -86,10 +84,6 @@ impl FormatBar {
 
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         row.set_border_width(6);
-        row.add(&linked(&[
-            &button("edit-undo-symbolic", "Undo (Ctrl+Z)", Format::Undo),
-            &button("edit-redo-symbolic", "Redo (Ctrl+Shift+Z)", Format::Redo),
-        ]));
         row.add(&style);
         let group = |range: std::ops::Range<usize>| {
             let buttons = toggles[range].iter();

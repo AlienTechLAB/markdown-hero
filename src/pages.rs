@@ -16,6 +16,7 @@ use std::time::Duration;
 const CSS: &str = "
 .page-sheets { background-color: shade(@theme_bg_color, 0.8); }
 .page-list row { padding: 8px; }
+.files:selected { background-color: alpha(@theme_fg_color, 0.15); color: @theme_fg_color; }
 ";
 /// The space around sheets, in pixels.
 const GAP: f64 = 24.0;

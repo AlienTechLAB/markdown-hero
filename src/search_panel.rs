@@ -7,6 +7,7 @@ use crate::render::escape;
 use gtk::prelude::*;
 use gtk::{glib, pango};
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
@@ -21,7 +22,7 @@ const HIT: u32 = 3;
 /// How often to look for new results.
 const INTERVAL: Duration = Duration::from_millis(40);
 
-type Unsaved = Option<(PathBuf, String)>;
+type Unsaved = HashMap<PathBuf, String>;
 
 pub struct SearchPanel {
     scroller: gtk::ScrolledWindow,
@@ -39,7 +40,7 @@ pub struct SearchPanel {
     search: RefCell<Option<Search>>,
     /// Counts searches, to stop the timer of an old one.
     generation: Cell<u32>,
-    /// Gives the file with unsaved changes, and its text.
+    /// Gives the files with unsaved changes, and their texts.
     unsaved: Box<dyn Fn() -> Unsaved>,
 }
 

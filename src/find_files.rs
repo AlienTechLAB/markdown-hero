@@ -4,6 +4,7 @@ use crate::find::{MAX_MATCHES, Query};
 use crate::{MAX_TEXT_SIZE, files, source};
 use ignore::WalkBuilder;
 use ignore::overrides::{Override, OverrideBuilder};
+use std::collections::HashMap;
 use std::io::Read;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -51,8 +52,8 @@ pub struct Scope {
     root: PathBuf,
     include: Override,
     exclude: Override,
-    /// A file with unsaved changes, and its text.
-    unsaved: Option<(PathBuf, String)>,
+    /// The texts of files with unsaved changes.
+    unsaved: HashMap<PathBuf, String>,
 }
 
 impl Scope {
@@ -62,7 +63,7 @@ impl Scope {
         root: &Path,
         include: &str,
         exclude: &str,
-        unsaved: Option<(PathBuf, String)>,
+        unsaved: HashMap<PathBuf, String>,
     ) -> Result<Self, String> {
         // Patterns to include would bring back hidden and ignored files if the
         // search itself knew about them.
@@ -134,10 +135,8 @@ pub fn start(query: Query, scope: Scope) -> Search {
             if !scope.include.is_empty() && !scope.include.matched(&path, false).is_whitelist() {
                 continue;
             }
-            let text = match &scope.unsaved {
-                Some((unsaved, text)) if *unsaved == path => Some(text.clone()),
-                _ => read(&path),
-            };
+            let unsaved = scope.unsaved.get(&path).cloned();
+            let text = unsaved.or_else(|| read(&path));
             let Some(text) = text else { continue };
             let mut hits = hits(&query, &text, files::is_markdown(&path));
             hits.truncate(left);
@@ -375,8 +374,8 @@ mod tests {
         ] {
             std::fs::write(root.join(name), text).unwrap();
         }
-        let find = |include, exclude, unsaved| {
-            let scope = Scope::new(&root, include, exclude, unsaved).unwrap();
+        let find = |include, exclude, unsaved: Option<_>| {
+            let scope = Scope::new(&root, include, exclude, HashMap::from_iter(unsaved)).unwrap();
             let search = start(query("word"), scope);
             let mut found = Vec::new();
             for message in search.messages.iter() {
@@ -398,7 +397,7 @@ mod tests {
         assert_eq!(find("", "api/, *.txt", None), "a.md 2, docs/c.md 1");
         let unsaved = Some((root.join("none.md"), "word".to_owned()));
         assert_eq!(find("none.md", "", unsaved), "none.md 1");
-        assert!(Scope::new(&root, "a{b", "", None).is_err());
+        assert!(Scope::new(&root, "a{b", "", HashMap::new()).is_err());
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

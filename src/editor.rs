@@ -4,10 +4,11 @@ use crate::find::{self, Found, Query, Step};
 use crate::highlight;
 use gtk::glib::translate::*;
 use gtk::prelude::*;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::ops::Range;
 use std::path::Path;
+use std::rc::Rc;
 
 // Declared by hand for the same reason as in webkit.rs: building does not
 // require the libgtksourceview-4-dev package.
@@ -23,19 +24,22 @@ unsafe extern "C" {
 }
 
 const FONT_SIZE_PT: f64 = 11.0;
+/// How far to look for a text in the history.
+const MAX_STEPS: u32 = 50;
 
-pub struct Editor {
-    scroller: gtk::ScrolledWindow,
+/// A text with its undo history, which lasts while others are being edited.
+/// Each has its own view, as GTK can crash after giving one another buffer.
+#[derive(Clone)]
+pub struct Document {
     view: gtk::TextView,
     buffer: gtk::TextBuffer,
-    font: gtk::CssProvider,
     /// Mark what was found, and the current match.
     found: gtk::TextTag,
     found_current: gtk::TextTag,
 }
 
-impl Editor {
-    pub fn new() -> Self {
+impl Document {
+    fn new(font: &gtk::CssProvider) -> Self {
         assert!(gtk::is_initialized_main_thread());
         // SAFETY: GTK is initialised, and the new widget's floating reference
         // is sunk by from_glib_none.
@@ -61,13 +65,8 @@ impl Editor {
         };
         follow_theme(&view);
         view.connect_style_updated(follow_theme);
-
-        let font = gtk::CssProvider::new();
         view.style_context()
-            .add_provider(&font, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
-
-        let scroller = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
-        scroller.add(&view);
+            .add_provider(font, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
 
         let tag = |color: &str| {
             let tag = gtk::TextTag::builder()
@@ -78,15 +77,56 @@ impl Editor {
             table.add(&tag);
             tag
         };
-        let (found, found_current) = (tag("#ffe08a"), tag("#ff9632"));
+        Self {
+            found: tag("#ffe08a"),
+            found_current: tag("#ff9632"),
+            view,
+            buffer,
+        }
+    }
+
+    pub fn text(&self) -> String {
+        let (start, end) = self.buffer.bounds();
+        self.buffer
+            .text(&start, &end, true)
+            .map_or_else(String::new, Into::into)
+    }
+}
+
+/// What to run when something changes in the current document.
+#[derive(Default)]
+struct Handlers {
+    changed: RefCell<Option<Box<dyn Fn()>>>,
+    state_changed: RefCell<Option<Box<dyn Fn()>>>,
+}
+
+impl Handlers {
+    fn run(handler: &RefCell<Option<Box<dyn Fn()>>>) {
+        if let Some(handler) = &*handler.borrow() {
+            handler();
+        }
+    }
+}
+
+pub struct Editor {
+    scroller: gtk::ScrolledWindow,
+    document: RefCell<Document>,
+    handlers: Rc<Handlers>,
+    font: gtk::CssProvider,
+}
+
+impl Editor {
+    pub fn new() -> Self {
+        let font = gtk::CssProvider::new();
+        let document = Document::new(&font);
+        let scroller = gtk::ScrolledWindow::new(gtk::Adjustment::NONE, gtk::Adjustment::NONE);
+        scroller.add(&document.view);
 
         let editor = Self {
             scroller,
-            view,
-            buffer,
+            document: RefCell::new(document),
+            handlers: Rc::default(),
             font,
-            found,
-            found_current,
         };
         editor.set_zoom(1.0);
         editor
@@ -96,40 +136,48 @@ impl Editor {
         self.scroller.upcast_ref()
     }
 
+    fn view(&self) -> gtk::TextView {
+        self.document.borrow().view.clone()
+    }
+
+    fn buffer(&self) -> gtk::TextBuffer {
+        self.document.borrow().buffer.clone()
+    }
+
     pub fn focus(&self) {
-        self.view.grab_focus();
+        self.view().grab_focus();
     }
 
     pub fn copy(&self) {
-        self.view.emit_by_name::<()>("copy-clipboard", &[]);
+        self.view().emit_by_name::<()>("copy-clipboard", &[]);
     }
 
     pub fn select_all(&self) {
-        self.view.emit_by_name::<()>("select-all", &[&true]);
+        self.view().emit_by_name::<()>("select-all", &[&true]);
     }
 
     /// The selection, or else the place of the cursor, in characters.
     fn selected(&self) -> Range<usize> {
-        match self.buffer.selection_bounds() {
+        match self.buffer().selection_bounds() {
             Some((start, end)) => start.offset() as usize..end.offset() as usize,
             None => {
-                let cursor = self.buffer.cursor_position() as usize;
+                let cursor = self.buffer().cursor_position() as usize;
                 cursor..cursor
             }
         }
     }
 
     pub fn selected_text(&self) -> String {
-        let bounds = self.buffer.selection_bounds();
-        let text = bounds.and_then(|(start, end)| self.buffer.text(&start, &end, true));
+        let bounds = self.buffer().selection_bounds();
+        let text = bounds.and_then(|(start, end)| self.buffer().text(&start, &end, true));
         text.map_or_else(String::new, Into::into)
     }
 
     /// Selects a range of characters.
     pub fn select(&self, range: &Range<usize>) {
-        let start = self.buffer.iter_at_offset(range.start as i32);
-        let end = self.buffer.iter_at_offset(range.end as i32);
-        self.buffer.select_range(&start, &end);
+        let start = self.buffer().iter_at_offset(range.start as i32);
+        let end = self.buffer().iter_at_offset(range.end as i32);
+        self.buffer().select_range(&start, &end);
     }
 
     /// Highlights what was found, and selects the match that `step` leads to.
@@ -137,21 +185,23 @@ impl Editor {
         self.clear_found();
         let matches = query.find(&self.text());
         let current = find::pick(&matches, step, &self.selected());
-        let table = self.buffer.tag_table().expect("a buffer has a tag table");
+        let table = self.buffer().tag_table().expect("a buffer has a tag table");
         // Above the syntax colours.
-        for tag in [&self.found, &self.found_current] {
+        let document = self.document.borrow().clone();
+        for tag in [&document.found, &document.found_current] {
             tag.set_priority(table.size() - 1);
         }
         for (index, range) in matches.iter().enumerate() {
-            let start = self.buffer.iter_at_offset(range.start as i32);
-            let end = self.buffer.iter_at_offset(range.end as i32);
-            self.buffer.apply_tag(&self.found, &start, &end);
+            let start = self.buffer().iter_at_offset(range.start as i32);
+            let end = self.buffer().iter_at_offset(range.end as i32);
+            self.buffer().apply_tag(&document.found, &start, &end);
             if current == Some(index) {
-                self.buffer.apply_tag(&self.found_current, &start, &end);
+                self.buffer()
+                    .apply_tag(&document.found_current, &start, &end);
                 if step != Step::Stay {
-                    self.buffer.select_range(&start, &end);
-                    let cursor = self.buffer.get_insert().expect("a buffer has a cursor");
-                    self.view.scroll_to_mark(&cursor, 0.2, false, 0.0, 0.0);
+                    self.buffer().select_range(&start, &end);
+                    let cursor = self.buffer().get_insert().expect("a buffer has a cursor");
+                    self.view().scroll_to_mark(&cursor, 0.2, false, 0.0, 0.0);
                 }
             }
         }
@@ -162,9 +212,12 @@ impl Editor {
     }
 
     pub fn clear_found(&self) {
-        let (start, end) = self.buffer.bounds();
-        self.buffer.remove_tag(&self.found, &start, &end);
-        self.buffer.remove_tag(&self.found_current, &start, &end);
+        let document = self.document.borrow().clone();
+        let (start, end) = document.buffer.bounds();
+        document.buffer.remove_tag(&document.found, &start, &end);
+        document
+            .buffer
+            .remove_tag(&document.found_current, &start, &end);
     }
 
     /// Replaces the selected match, if it is one. The cursor ends up after it.
@@ -206,19 +259,19 @@ impl Editor {
             }
         }
         self.replace_range(&whole, &new);
-        self.buffer
-            .place_cursor(&self.buffer.iter_at_offset(cursor as i32));
+        self.buffer()
+            .place_cursor(&self.buffer().iter_at_offset(cursor as i32));
         replacements.len()
     }
 
     fn replace_range(&self, range: &Range<usize>, new: &str) {
-        let mut start = self.buffer.iter_at_offset(range.start as i32);
-        let mut end = self.buffer.iter_at_offset(range.end as i32);
-        self.buffer.begin_user_action();
-        self.buffer.delete(&mut start, &mut end);
-        self.buffer.insert(&mut start, new);
-        self.buffer.end_user_action();
-        self.buffer.place_cursor(&start);
+        let mut start = self.buffer().iter_at_offset(range.start as i32);
+        let mut end = self.buffer().iter_at_offset(range.end as i32);
+        self.buffer().begin_user_action();
+        self.buffer().delete(&mut start, &mut end);
+        self.buffer().insert(&mut start, new);
+        self.buffer().end_user_action();
+        self.buffer().place_cursor(&start);
     }
 
     /// Changes the text to a new one, which can be undone.
@@ -242,45 +295,111 @@ impl Editor {
         self.replace_range(&(start..old_length - end), &middle);
     }
 
-    /// Replaces the document, which cannot be undone, and marks it unmodified.
-    pub fn load(&self, text: &str, path: &Path) {
-        highlight::set_language(&self.buffer, path, text);
+    /// Goes a step back in the history, or forward again.
+    pub fn undo(&self, redo: bool) {
+        let buffer = self.buffer();
+        if self.can_undo(redo) {
+            buffer.emit_by_name::<()>(if redo { "redo" } else { "undo" }, &[]);
+            self.show_cursor();
+        }
+    }
+
+    pub fn can_undo(&self, redo: bool) -> bool {
+        self.buffer()
+            .property(if redo { "can-redo" } else { "can-undo" })
+    }
+
+    /// Goes through the history until the text is `new`. Returns whether it was
+    /// there, and changes nothing if not.
+    pub fn undo_to(&self, new: &str, redo: bool) -> bool {
+        let mut steps = 0;
+        while self.text() != new {
+            if steps == MAX_STEPS || !self.can_undo(redo) {
+                for _ in 0..steps {
+                    self.undo(!redo);
+                }
+                return false;
+            }
+            self.undo(redo);
+            steps += 1;
+        }
+        true
+    }
+
+    fn show_cursor(&self) {
+        let cursor = self.buffer().get_insert().expect("a buffer has a cursor");
+        self.view().scroll_to_mark(&cursor, 0.2, false, 0.0, 0.0);
+    }
+
+    /// Starts with a new, unmodified document. Returns the old one.
+    pub fn load(&self, text: &str, path: &Path) -> Document {
+        let document = Document::new(&self.font);
+        highlight::set_language(&document.buffer, path, text);
         // Keep to the kind of indentation the file has. Makefiles need tabs.
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         let uses_tabs = name.to_lowercase().starts_with("makefile")
             || text.lines().any(|line| line.starts_with('\t'));
-        self.view
+        document
+            .view
             .set_property("insert-spaces-instead-of-tabs", !uses_tabs);
-        let buffer: *mut c_void = self.buffer.as_ptr().cast();
+        let buffer: *mut c_void = document.buffer.as_ptr().cast();
         // SAFETY: the buffer is a live GtkSourceBuffer, and the calls are paired.
         unsafe { gtk_source_buffer_begin_not_undoable_action(buffer) };
-        self.buffer.set_text(text);
+        document.buffer.set_text(text);
         unsafe { gtk_source_buffer_end_not_undoable_action(buffer) };
-        self.buffer.place_cursor(&self.buffer.start_iter());
-        self.buffer.set_modified(false);
+        document.buffer.place_cursor(&document.buffer.start_iter());
+        document.buffer.set_modified(false);
+
+        let handlers = self.handlers.clone();
+        document
+            .buffer
+            .connect_changed(move |_| Handlers::run(&handlers.changed));
+        let handlers = self.handlers.clone();
+        document
+            .buffer
+            .connect_modified_changed(move |_| Handlers::run(&handlers.state_changed));
+        for property in ["can-undo", "can-redo"] {
+            let handlers = self.handlers.clone();
+            document
+                .buffer
+                .connect_notify_local(Some(property), move |_, _| {
+                    Handlers::run(&handlers.state_changed);
+                });
+        }
+        self.show(document)
+    }
+
+    /// Goes on with a document from before. Returns the old one.
+    pub fn show(&self, document: Document) -> Document {
+        self.clear_found();
+        self.scroller.remove(&self.view());
+        self.scroller.add(&document.view);
+        document.view.show();
+        let old = self.document.replace(document);
+        self.show_cursor();
+        old
     }
 
     pub fn text(&self) -> String {
-        let (start, end) = self.buffer.bounds();
-        self.buffer
-            .text(&start, &end, true)
-            .map_or_else(String::new, Into::into)
+        self.document.borrow().text()
     }
 
     pub fn is_modified(&self) -> bool {
-        self.buffer.is_modified()
+        self.buffer().is_modified()
     }
 
     pub fn set_unmodified(&self) {
-        self.buffer.set_modified(false);
+        self.buffer().set_modified(false);
     }
 
     pub fn connect_changed(&self, run: impl Fn() + 'static) {
-        self.buffer.connect_changed(move |_| run());
+        self.handlers.changed.replace(Some(Box::new(run)));
     }
 
-    pub fn connect_modified_changed(&self, run: impl Fn() + 'static) {
-        self.buffer.connect_modified_changed(move |_| run());
+    /// Reports when the document is changed for the first time or saved, and
+    /// when undoing becomes possible or impossible.
+    pub fn connect_state_changed(&self, run: impl Fn() + 'static) {
+        self.handlers.state_changed.replace(Some(Box::new(run)));
     }
 
     pub fn set_zoom(&self, level: f64) {
@@ -291,7 +410,7 @@ impl Editor {
     }
 }
 
-fn is_dark(view: &gtk::TextView) -> bool {
+pub fn is_dark(view: &impl IsA<gtk::Widget>) -> bool {
     view.style_context()
         .lookup_color("theme_base_color")
         .is_some_and(|c| 0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue() < 0.5)
