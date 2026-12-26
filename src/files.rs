@@ -15,7 +15,6 @@ use std::rc::Rc;
 use std::time::Duration;
 
 pub const MARKDOWN: [&str; 4] = ["md", "markdown", "mdown", "mkd"];
-/// Image file extensions with their media types.
 pub const IMAGES: [(&str, &str); 4] = [
     ("jpg", "image/jpeg"),
     ("jpeg", "image/jpeg"),
@@ -241,7 +240,6 @@ impl Files {
         self.scroller.upcast_ref()
     }
 
-    /// Sets which files have unsaved changes.
     pub fn set_changed(&self, changed: HashSet<PathBuf>) {
         if *self.changed.borrow() != changed {
             self.changed.replace(changed);

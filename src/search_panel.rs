@@ -12,7 +12,6 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
-// Columns.
 const MARKUP: u32 = 0;
 const TOOLTIP: u32 = 1;
 /// The indices of the file, and of the hit or -1.
@@ -223,7 +222,6 @@ impl SearchPanel {
         self.view.grab_focus();
     }
 
-    /// Sets the folder to search.
     pub fn set_root(self: &Rc<Self>, root: Option<PathBuf>) {
         if *self.root.borrow() != root {
             self.root.replace(root);

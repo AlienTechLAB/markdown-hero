@@ -44,7 +44,7 @@ unsafe extern "C" {
 }
 
 /// Longer texts are shown without colours, which take too long to work out.
-pub const MAX_LENGTH: usize = 200_000;
+const MAX_LENGTH: usize = 200_000;
 
 /// Sets the language of a source buffer to suit a file. Unknown kinds of
 /// files are left without colours.
@@ -75,7 +75,6 @@ pub fn set_language(buffer: &gtk::TextBuffer, path: &Path, text: &str) {
     }
 }
 
-/// Sets the colours of a source buffer.
 pub fn set_scheme(buffer: &gtk::TextBuffer, dark: bool) {
     let id = if dark { c"cobalt" } else { c"classic" };
     // SAFETY: as for the language above; a null scheme is allowed too.

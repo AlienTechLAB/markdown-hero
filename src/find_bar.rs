@@ -257,7 +257,6 @@ impl FindBar {
         self.replace_buttons.set_visible(shown);
     }
 
-    /// Sets whether the document can be edited.
     pub fn set_editable(&self, editable: bool) {
         self.expand.set_sensitive(editable);
     }

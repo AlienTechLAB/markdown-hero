@@ -47,7 +47,6 @@ pub fn source(light: &str, dark: &str) -> String {
     ))
 }
 
-/// A page holding just an image.
 pub fn image(data: &[u8], media_type: &str) -> String {
     let data = gtk::glib::base64_encode(data);
     page(&format!(

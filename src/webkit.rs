@@ -114,7 +114,7 @@ impl WebView {
             (widget, settings)
         };
         // This removes all scripts from documents. Only the viewer's own ones
-        // for scrolling can run.
+        // can run.
         settings.set_property("enable-javascript-markup", false);
         // The default menu offers browser items such as Back and Reload.
         widget.connect_local("context-menu", false, |_| Some(true.to_value()));
@@ -173,7 +173,6 @@ impl WebView {
         self.widget.property("title")
     }
 
-    /// Clicks somewhere in the page.
     #[cfg(test)]
     pub fn click(&self, x: f64, y: f64) {
         use gtk::gdk;

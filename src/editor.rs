@@ -173,7 +173,6 @@ impl Editor {
         text.map_or_else(String::new, Into::into)
     }
 
-    /// Selects a range of characters.
     pub fn select(&self, range: &Range<usize>) {
         let start = self.buffer().iter_at_offset(range.start as i32);
         let end = self.buffer().iter_at_offset(range.end as i32);
@@ -186,8 +185,8 @@ impl Editor {
         let matches = query.find(&self.text());
         let current = find::pick(&matches, step, &self.selected());
         let table = self.buffer().tag_table().expect("a buffer has a tag table");
-        // Above the syntax colours.
         let document = self.document.borrow().clone();
+        // Above the syntax colours.
         for tag in [&document.found, &document.found_current] {
             tag.set_priority(table.size() - 1);
         }
@@ -246,7 +245,6 @@ impl Editor {
         for (range, replacement) in &replacements {
             new.extend(old.by_ref().take(range.start - position));
             new += replacement;
-            // Skip the match itself.
             old.by_ref().take(range.len()).for_each(drop);
             position = range.end;
         }
@@ -369,7 +367,7 @@ impl Editor {
         self.show(document)
     }
 
-    /// Goes on with a document from before. Returns the old one.
+    /// Replaces the document in the editor. Returns the old one.
     pub fn show(&self, document: Document) -> Document {
         self.clear_found();
         self.scroller.remove(&self.view());

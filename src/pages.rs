@@ -797,7 +797,6 @@ impl Pages {
         }
     }
 
-    /// Copies the selected text, if any.
     pub fn copy(&self) {
         self.copy_to(&gdk::SELECTION_CLIPBOARD);
     }

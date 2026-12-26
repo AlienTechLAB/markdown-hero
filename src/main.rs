@@ -1,3 +1,4 @@
+mod change_bar;
 mod editor;
 mod files;
 mod find;
@@ -16,6 +17,7 @@ mod selection;
 mod source;
 mod webkit;
 
+use change_bar::ChangeBar;
 use editor::Editor;
 use files::Files;
 use find::{Query, Step};
@@ -116,9 +118,7 @@ enum View {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Mode {
     Preview,
-    /// Editing the formatted text.
     Formatted,
-    /// Editing the text of the file.
     Source,
 }
 
@@ -191,15 +191,20 @@ struct Viewer {
     path: RefCell<Option<PathBuf>>,
     /// The file's contents when last read or written.
     on_disk: RefCell<Vec<u8>>,
+    /// Reports changes to the file for as long as it exists.
+    monitor: RefCell<Option<gio::FileMonitor>>,
+    is_check_due: Cell<bool>,
+    change_bar: ChangeBar,
+    /// Contents by another program that the user does not want to load.
+    ignored: RefCell<Option<Vec<u8>>>,
     line_ending: Cell<LineEnding>,
-    /// The links in the preview.
     links: RefCell<Rc<Links>>,
     /// The ID of the element to scroll to once the preview is ready.
     fragment: RefCell<Option<String>>,
     /// The position to give the web view when it is next rendered.
     scroll: RefCell<Option<Position>>,
     history: History,
-    /// Whether the text has changed since the preview was rendered.
+    /// Whether the preview has to be rendered again before it is shown.
     stale: Cell<bool>,
 }
 
@@ -374,6 +379,14 @@ impl Viewer {
                 viewer.apply(format);
             }
         });
+        let viewer = created.clone();
+        let change_bar = ChangeBar::new(move |reload| {
+            let viewer = viewer.borrow().upgrade();
+            if let Some(viewer) = viewer {
+                viewer.answer_change(reload);
+            }
+        });
+        document.add(change_bar.widget());
         document.add(find_bar.widget());
         document.add(format_bar.widget());
         document.pack_start(&stack, true, true, 0);
@@ -443,6 +456,10 @@ impl Viewer {
             is_rendering: Cell::default(),
             path: RefCell::new(None),
             on_disk: RefCell::default(),
+            monitor: RefCell::default(),
+            is_check_due: Cell::default(),
+            change_bar,
+            ignored: RefCell::default(),
             line_ending: Cell::default(),
             links: RefCell::default(),
             fragment: RefCell::default(),
@@ -515,6 +532,15 @@ impl Viewer {
         viewer.editor.connect_state_changed(move || {
             if let Some(viewer) = weak.upgrade() {
                 viewer.update_modified();
+            }
+        });
+        // Not every file system reports changes, so look when coming back, too.
+        let weak = Rc::downgrade(&viewer);
+        viewer.window.connect_is_active_notify(move |window| {
+            if window.is_active()
+                && let Some(viewer) = weak.upgrade()
+            {
+                viewer.check_disk_soon();
             }
         });
         let weak = Rc::downgrade(&viewer);
@@ -621,7 +647,6 @@ impl Viewer {
         self.window.add_action(action);
     }
 
-    /// Asks for a file or a folder to open.
     fn choose(self: &Rc<Self>) {
         // The native dialog can only offer one or the other.
         let dialog = gtk::FileChooserDialog::new(
@@ -1016,7 +1041,6 @@ impl Viewer {
         true
     }
 
-    /// The text field that is being used, if any.
     fn focused_entry(&self) -> Option<gtk::Entry> {
         self.window.focused_widget()?.downcast().ok()
     }
@@ -1249,7 +1273,7 @@ impl Viewer {
         }
     }
 
-    /// Searches again once the user stops typing in the editor.
+    /// Searches again shortly after a change in the editor.
     fn search_soon(self: &Rc<Self>) {
         if !self.is_editing() || !self.find_bar.is_open() || self.is_search_due.replace(true) {
             return;
@@ -1281,7 +1305,6 @@ impl Viewer {
         self.files.focus();
     }
 
-    /// Opens a file that was picked in the side panel.
     fn open_picked(&self, path: &Path) {
         if self.path.borrow().as_deref() != Some(path) {
             self.open(path);
@@ -1328,7 +1351,6 @@ impl Viewer {
         })
     }
 
-    /// Remembers a place to go back to.
     fn leave(&self, from: Entry) {
         self.history.leave(from);
         self.update_history();
@@ -1448,8 +1470,14 @@ impl Viewer {
         let path = self.path.borrow().clone();
         if let Some(path) = path
             && self.confirm_unsaved()
-            && self.load(&path)
         {
+            self.reload_now(&path);
+        }
+    }
+
+    /// Reads the file again, which loses unsaved changes.
+    fn reload_now(&self, path: &Path) {
+        if self.load(path) {
             // Stay in the editor, if that is still possible.
             let mode = self.mode.get();
             self.set_mode(if self.edit.is_enabled() {
@@ -1458,6 +1486,71 @@ impl Viewer {
                 Mode::Preview
             });
         }
+    }
+
+    /// Reports changes to the current file by other programs.
+    fn watch(&self, path: &Path) {
+        let monitor = gio::File::for_path(path)
+            .monitor_file(gio::FileMonitorFlags::WATCH_MOVES, gio::Cancellable::NONE)
+            .ok();
+        if let Some(monitor) = &monitor {
+            let weak = self.this.clone();
+            monitor.connect_changed(move |_, _, _, _| {
+                if let Some(viewer) = weak.upgrade() {
+                    viewer.check_disk_soon();
+                }
+            });
+        }
+        self.monitor.replace(monitor);
+    }
+
+    /// Checks the file after a moment, as it may still be being written.
+    fn check_disk_soon(&self) {
+        if self.is_check_due.replace(true) {
+            return;
+        }
+        let weak = self.this.clone();
+        glib::timeout_add_local_once(std::time::Duration::from_millis(300), move || {
+            if let Some(viewer) = weak.upgrade() {
+                viewer.is_check_due.set(false);
+                viewer.check_disk();
+            }
+        });
+    }
+
+    /// Offers to reload the file if another program has changed it.
+    fn check_disk(&self) {
+        let Some(path) = self.path.borrow().clone() else {
+            return;
+        };
+        // A missing file may be about to be replaced, and cannot be reloaded.
+        let is_changed = std::fs::read(&path).is_ok_and(|bytes| {
+            bytes != *self.on_disk.borrow() && Some(&bytes) != self.ignored.borrow().as_ref()
+        });
+        if is_changed {
+            self.change_bar
+                .show(&name(&path), self.editor.is_modified());
+        } else {
+            self.change_bar.hide();
+        }
+    }
+
+    fn answer_change(&self, reload: bool) {
+        let Some(path) = self.path.borrow().clone() else {
+            return;
+        };
+        if !reload {
+            self.ignored.replace(std::fs::read(&path).ok());
+            self.change_bar.hide();
+            return;
+        }
+        // Do not lose something that was typed just now without a warning.
+        let was_modified = self.editor.is_modified();
+        if self.sync() && self.editor.is_modified() && !was_modified {
+            self.check_disk();
+            return;
+        }
+        self.reload_now(&path);
     }
 
     /// Changes to another file. Returns whether that worked.
@@ -1540,11 +1633,15 @@ impl Viewer {
             self.unsaved.borrow_mut().insert(previous, old);
         }
         self.undone.take();
+        self.ignored.take();
+        self.watch(path);
         self.stale.set(true);
 
         let folder = path.parent().unwrap_or(Path::new(""));
         self.header.set_subtitle(Some(&folder.to_string_lossy()));
         self.update_modified();
+        // Unsaved changes from before may be based on older contents.
+        self.check_disk();
         true
     }
 
@@ -1564,6 +1661,7 @@ impl Viewer {
         }
         self.on_disk.replace(bytes);
         self.editor.set_unmodified();
+        self.check_disk();
         self.search_panel.start();
         true
     }
@@ -1617,7 +1715,6 @@ impl Viewer {
         is_written
     }
 
-    /// The texts of all files with unsaved changes.
     fn unsaved_texts(&self) -> HashMap<PathBuf, String> {
         let unsaved = self.unsaved.borrow();
         let kept = unsaved
@@ -1629,7 +1726,6 @@ impl Viewer {
             .collect()
     }
 
-    /// The files with unsaved changes.
     fn unsaved_files(&self) -> Vec<PathBuf> {
         let current = self.path.borrow().clone();
         let current = current.filter(|_| self.editor.is_modified());
@@ -1857,10 +1953,13 @@ impl Viewer {
         self.web.load_html(&html, &uri, self.scroll.take());
     }
 
-    /// Shows in the title whether there are unsaved changes.
+    /// Updates everything that depends on which files have unsaved changes.
     fn update_modified(&self) {
         let modified = self.editor.is_modified();
         self.save.set_enabled(modified);
+        if self.change_bar.is_visible() {
+            self.change_bar.show(&self.file_name(), modified);
+        }
         let unsaved = self.unsaved_files();
         self.save_all.set_enabled(!unsaved.is_empty());
         self.files.set_changed(unsaved.into_iter().collect());
@@ -2031,8 +2130,8 @@ impl Viewer {
             return true;
         }
         if clicked {
-            // Opening may ask about unsaved changes, which has to wait until
-            // the web view has its answer.
+            // Opening loads another page, which has to wait until the web view
+            // has its answer.
             let (viewer, uri) = (self.clone(), uri.to_owned());
             glib::idle_add_local_once(move || viewer.open_link(&uri));
         }
@@ -2115,7 +2214,6 @@ const INDENT: &str = "(() => {
         document.execCommand('insertText', false, '\\t');
 })()";
 
-/// The name of a file without its folder.
 fn name(path: &Path) -> String {
     let name = path.file_name().unwrap_or_default();
     name.to_string_lossy().into_owned()
@@ -2183,7 +2281,6 @@ fn menu() -> gio::Menu {
     menu
 }
 
-/// The state of an on/off action.
 fn is_on(action: &gio::SimpleAction) -> bool {
     action.state().and_then(|s| s.get()).unwrap_or(false)
 }
@@ -2231,6 +2328,9 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
+
+    /// The longest that the window may be busy. Usually, it is far less.
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
 
     /// Waits for the pages to be laid out, which takes longer on a busy computer.
     fn wait_for_pages(viewer: &Viewer, is_done: impl Fn(usize) -> bool) {
@@ -2664,10 +2764,6 @@ mod tests {
         let permissions = std::fs::metadata(&saved).unwrap().permissions();
         let mode = std::os::unix::fs::PermissionsExt::mode(&permissions);
         assert_eq!(mode & 0o777, 0o755);
-        let start = std::time::Instant::now();
-        let large = script.repeat(highlight::MAX_LENGTH / script.len());
-        highlight::html(&large, &saved, false);
-        println!("Coloured {} bytes in {:?}", large.len(), start.elapsed());
         viewer.open(&path);
         settle();
         assert!(viewer.is_paged() && viewer.edit.is_enabled());
@@ -2767,7 +2863,6 @@ mod tests {
         wait_for_pages(&viewer, |count| count > 1);
         run("select-all");
         let text = clipboard();
-        println!("SELECTED {:?}", &text[..150]);
         assert!(text.starts_with("Title here\n"), "{text}");
         assert!(text.contains("Some words with a link in them."), "{text}");
         assert!(text.trim_end().ends_with("The end."), "{text}");
@@ -3156,17 +3251,15 @@ mod tests {
         assert_eq!(bar.status(), "1 of 1");
 
         // A large document stays quick.
-        let start = std::time::Instant::now();
         buffer.set_text(&"apple and more words\n".repeat(20_000));
-        let took = start.elapsed();
         let start = std::time::Instant::now();
         bar.fill("apple", "", "pear");
         viewer.search(Step::Here);
-        println!("LARGE loaded {took:?}, found {:?}", start.elapsed());
+        assert!(start.elapsed() < LIMIT);
         assert_eq!(bar.status(), "1 of 10000+");
         let start = std::time::Instant::now();
         viewer.handle_find(Request::ReplaceAll);
-        println!("LARGE replaced {:?}", start.elapsed());
+        assert!(start.elapsed() < LIMIT);
         assert_eq!(bar.status(), "20000 replaced");
         let asked = answer(gtk::ResponseType::No);
         viewer.window.close();
@@ -3302,7 +3395,6 @@ mod tests {
             let text = "apple and more\n".repeat(200);
             std::fs::write(folder.join(format!("many{index}.txt")), text).unwrap();
         }
-        let begin = std::time::Instant::now();
         panel.start();
         let mut longest = std::time::Duration::ZERO;
         while panel.status() == "Searching…" || panel.status().ends_with("searching…") {
@@ -3310,10 +3402,7 @@ mod tests {
             gtk::main_iteration_do(false);
             longest = longest.max(step.elapsed());
         }
-        println!(
-            "LARGE folder {:?}, longest step {longest:?}",
-            begin.elapsed()
-        );
+        assert!(longest < LIMIT, "{longest:?}");
         assert!(
             panel.status().starts_with("The first 10000 results"),
             "{}",
@@ -3488,7 +3577,6 @@ mod tests {
                 select("Last");
                 viewer.apply(format);
             });
-            println!("{format:?}");
             check(changed, expect("Last.", wanted));
         }
         let changed = edit(&|| {
@@ -3888,6 +3976,105 @@ mod tests {
         assert!(asked.get());
         assert_eq!(read(&one), "# One\r\n\r\nEnd.\r\n");
         assert_eq!(read(&two), "# Two\n\nOther.\n");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs a display"]
+    fn notices_changes_by_other_programs() {
+        let (viewer, folder) = start("changes");
+        let run = |name: &str| viewer.window.lookup_action(name).unwrap().activate(None);
+        let (path, other) = (folder.join("one.md"), folder.join("two.md"));
+        std::fs::write(&path, "One\n").unwrap();
+        std::fs::write(&other, "Two\n").unwrap();
+        let bar = &viewer.change_bar;
+        // Some programs write to the file, and others replace it.
+        let write = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            settle();
+            settle();
+        };
+        let replace = |text: &str| {
+            std::fs::write(folder.join("new"), text).unwrap();
+            std::fs::rename(folder.join("new"), &path).unwrap();
+            settle();
+            settle();
+        };
+        let text = || viewer.editor.text();
+        viewer.open(&path);
+        settle();
+        assert!(!bar.is_visible());
+
+        // Without unsaved changes, there is nothing to lose.
+        write("Changed\n");
+        assert_eq!(bar.text(), "one.md has been changed by another program.");
+        assert!(bar.is_visible() && text() == "One\n");
+        screenshot(&viewer.window, "changed");
+        bar.respond(true);
+        assert!(!bar.is_visible() && text() == "Changed\n");
+        // A change that is taken back does not matter any more.
+        replace("Replaced\n");
+        assert!(bar.is_visible());
+        replace("Changed\n");
+        assert!(!bar.is_visible());
+
+        // The warning comes and goes with unsaved changes.
+        run("source");
+        replace("Again\n");
+        assert!(bar.is_visible() && !bar.text().contains("lost"));
+        viewer.editor.change("Mine\n");
+        assert!(bar.text().contains("will be lost"));
+        run("undo");
+        assert!(!bar.text().contains("lost"));
+        run("redo");
+        settle();
+        screenshot(&viewer.window, "changed-both");
+        // Ignoring lasts until the next change, and saving still asks.
+        bar.respond(false);
+        viewer.check_disk();
+        assert!(!bar.is_visible() && text() == "Mine\n");
+        let asked = answer(gtk::ResponseType::Cancel);
+        assert!(!viewer.save() && asked.get());
+        write("Newer\n");
+        assert!(bar.is_visible());
+        bar.respond(true);
+        assert!(!bar.is_visible() && text() == "Newer\n");
+        assert!(viewer.is_editing() && !viewer.editor.is_modified());
+
+        // Saving is not a change by another program.
+        viewer.editor.change("Saved\n");
+        run("save");
+        settle();
+        settle();
+        assert!(!bar.is_visible());
+        // Neither are changes to a file that is not open, until it is.
+        viewer.editor.change("Kept\n");
+        viewer.open(&other);
+        settle();
+        write("Elsewhere\n");
+        assert!(!bar.is_visible());
+        viewer.open(&path);
+        assert!(bar.is_visible() && bar.text().contains("will be lost"));
+        assert_eq!(text(), "Kept\n");
+
+        // Text typed just before reloading is not lost without a warning.
+        bar.respond(true);
+        run("edit");
+        wait_for_formatted(&viewer);
+        settle();
+        write("Last\n");
+        assert!(!bar.text().contains("lost"));
+        select_text(&viewer, "Elsewhere");
+        type_text(&viewer, "Typed");
+        bar.respond(true);
+        assert!(bar.is_visible() && bar.text().contains("will be lost"));
+        assert_eq!(text(), "Typed\n");
+        bar.respond(true);
+        assert_eq!(wait_for_formatted(&viewer), 0);
+        assert_eq!(
+            (viewer.view(), text().as_str()),
+            (View::Formatted, "Last\n")
+        );
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
