@@ -26,6 +26,7 @@ unsafe extern "C" {
         rectangles: *mut *mut Rectangle,
         count: *mut c_uint,
     ) -> glib::ffi::gboolean;
+    fn poppler_page_get_text(page: *mut c_void) -> *mut c_char;
     fn poppler_page_get_text_attributes(page: *mut c_void) -> *mut glib::ffi::GList;
     fn poppler_page_free_text_attributes(list: *mut glib::ffi::GList);
     fn poppler_page_get_selected_text(
@@ -131,6 +132,25 @@ pub fn pages(data: Vec<u8>) -> Result<Vec<Page>, glib::Error> {
 }
 
 impl Page {
+    /// All characters on the page, with their areas. Line breaks have no width.
+    pub fn characters(&self) -> Vec<(char, Rectangle)> {
+        let page: *mut c_void = self.page.as_ptr().cast();
+        // SAFETY: the page is alive. Poppler returns a text and an array with
+        // an area for each character, which are freed after their last use.
+        unsafe {
+            let text: Option<glib::GString> = from_glib_full(poppler_page_get_text(page));
+            let (mut areas, mut count) = (ptr::null_mut(), 0);
+            if poppler_page_get_text_layout(page, &mut areas, &mut count) == glib::ffi::GFALSE {
+                return Vec::new();
+            }
+            let text = text.unwrap_or_default();
+            let characters = slice::from_raw_parts(areas, count as usize);
+            let characters = text.chars().zip(characters.iter().copied()).collect();
+            glib::ffi::g_free(areas.cast());
+            characters
+        }
+    }
+
     /// The coloured pieces of text on the page. Black text is left out.
     pub fn texts(&self) -> &[Text] {
         self.texts.get_or_init(|| self.find_texts())

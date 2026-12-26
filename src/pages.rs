@@ -1,12 +1,14 @@
 //! Shows a document as sheets of paper, and as a list of thumbnails.
 
+use crate::find::{self, Found, Query, Step};
 use crate::links::Links;
-use crate::pdf::{Page, Style};
+use crate::pdf::{Page, Rectangle, Style};
 use crate::selection::{Point, Selection};
 use gtk::prelude::*;
 use gtk::{cairo, gdk, glib};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 
@@ -42,6 +44,21 @@ struct Drag {
     pointer: (f64, f64),
 }
 
+/// The text of all pages.
+struct Characters {
+    text: String,
+    /// The page and the area of each character.
+    areas: Vec<(usize, Rectangle)>,
+}
+
+/// A part of a match on one line.
+struct Highlight {
+    page: usize,
+    area: Rectangle,
+    /// The index of the match.
+    index: usize,
+}
+
 pub struct Pages {
     this: Weak<Self>,
     list: gtk::ListBox,
@@ -60,6 +77,12 @@ pub struct Pages {
     /// A place to scroll to as soon as the sheets are tall enough.
     target: Cell<Option<Place>>,
     selection: Cell<Option<Selection>>,
+    /// Only worked out when needed, as that takes a while.
+    characters: RefCell<Option<Rc<Characters>>>,
+    highlights: RefCell<Vec<Highlight>>,
+    found: Cell<Found>,
+    /// The current match, as a range of characters.
+    found_at: RefCell<Option<Range<usize>>>,
     drag: Cell<Option<Drag>>,
     /// Whether a timer is running to scroll while dragging.
     is_scrolling: Cell<bool>,
@@ -109,6 +132,10 @@ impl Pages {
             reveal: Cell::new(false),
             target: Cell::new(None),
             selection: Cell::new(None),
+            characters: RefCell::default(),
+            highlights: RefCell::default(),
+            found: Cell::default(),
+            found_at: RefCell::default(),
             drag: Cell::new(None),
             is_scrolling: Cell::new(false),
         });
@@ -170,7 +197,7 @@ impl Pages {
     /// Replaces the pages, staying at the same place if there were any.
     pub fn show(&self, pages: Vec<Page>, links: Rc<Links>) {
         let place = self.place();
-        self.selection.set(None);
+        self.forget_text();
         self.links.replace(links);
         self.pages.replace(pages.into_iter().map(Rc::new).collect());
         self.fill_list();
@@ -178,10 +205,126 @@ impl Pages {
     }
 
     pub fn clear(&self) {
-        self.selection.set(None);
+        self.forget_text();
         self.pages.take();
         self.fill_list();
         self.fill_sheets(None);
+    }
+
+    /// Forgets everything about the text of the old pages.
+    fn forget_text(&self) {
+        self.selection.set(None);
+        self.characters.take();
+        self.clear_found();
+    }
+
+    fn characters(&self) -> Rc<Characters> {
+        let mut characters = self.characters.borrow_mut();
+        let characters = characters.get_or_insert_with(|| {
+            let mut all = Characters {
+                text: String::new(),
+                areas: Vec::new(),
+            };
+            for (index, page) in self.pages.borrow().iter().enumerate() {
+                for (character, area) in page.characters() {
+                    all.text.push(character);
+                    all.areas.push((index, area));
+                }
+                all.text.push('\n');
+                let (x1, y1, x2, y2) = (0.0, page.height, 0.0, page.height);
+                all.areas.push((index, Rectangle { x1, y1, x2, y2 }));
+            }
+            Rc::new(all)
+        });
+        characters.clone()
+    }
+
+    /// Highlights what was found, and scrolls to the match that `step` leads
+    /// to.
+    pub fn find(&self, query: &Query, step: Step) -> Found {
+        let characters = self.characters();
+        let matches = query.find(&characters.text);
+        let at = self.found_at.borrow().clone().unwrap_or_else(|| {
+            // Start with what is in the window.
+            let (index, y) = self.place().unwrap_or_default();
+            let height = self
+                .pages
+                .borrow()
+                .get(index)
+                .map_or(0.0, |page| page.height);
+            let is_shown =
+                |(page, area): &(usize, Rectangle)| (*page, area.y1) >= (index, y * height);
+            let first = characters.areas.iter().position(is_shown).unwrap_or(0);
+            first..first
+        });
+        let current = find::pick(&matches, step, &at);
+
+        let mut highlights: Vec<Highlight> = Vec::new();
+        for (index, range) in matches.iter().enumerate() {
+            for &(page, area) in &characters.areas[range.clone()] {
+                // Line breaks have no width.
+                if area.x2 <= area.x1 {
+                    continue;
+                }
+                match highlights.last_mut() {
+                    Some(last)
+                        if (last.index, last.page) == (index, page)
+                            && last.area.y1 < area.y2
+                            && area.y1 < last.area.y2
+                            && area.x1 >= last.area.x1 =>
+                    {
+                        last.area.x2 = last.area.x2.max(area.x2);
+                        last.area.y1 = last.area.y1.min(area.y1);
+                        last.area.y2 = last.area.y2.max(area.y2);
+                    }
+                    _ => highlights.push(Highlight { page, area, index }),
+                }
+            }
+        }
+        if let Some(index) = current.filter(|_| step != Step::Stay) {
+            self.found_at.replace(Some(matches[index].clone()));
+            if let Some(first) = highlights.iter().find(|found| found.index == index) {
+                self.reveal(first.page, first.area);
+            }
+        }
+        self.highlights.replace(highlights);
+        let found = Found {
+            count: matches.len(),
+            current,
+        };
+        self.found.set(found);
+        self.redraw();
+        found
+    }
+
+    pub fn clear_found(&self) {
+        self.highlights.take();
+        self.found.take();
+        self.found_at.take();
+        self.redraw();
+    }
+
+    fn redraw(&self) {
+        self.sheets.foreach(|sheet| sheet.queue_draw());
+    }
+
+    /// Scrolls an area on a page into view, if it is not there yet.
+    fn reveal(&self, index: usize, area: Rectangle) {
+        let (extents, scale) = (self.extents(), self.scale());
+        let Some(&(top, height)) = extents.get(index) else {
+            return;
+        };
+        let adjustment = self.scroller.vadjustment();
+        let (shown, window) = (adjustment.value(), adjustment.page_size());
+        let (y1, y2) = (top + area.y1 * scale, top + area.y2 * scale);
+        if self.target.get().is_some() || y1 < shown || y2 > shown + window {
+            self.scroll_to_place((index, (y1 - top - window / 3.0) / height));
+        }
+        // The sheets are in the middle, and wider than the window if zoomed.
+        let width = self.pages.borrow()[index].width;
+        let adjustment = self.scroller.hadjustment();
+        let left = (adjustment.upper() - width * scale) / 2.0;
+        adjustment.clamp_page(left + area.x1 * scale, left + area.x2 * scale);
     }
 
     /// Scrolls to the element with an ID. Returns whether it was found.
@@ -465,11 +608,33 @@ impl Pages {
 
         let (weak, page) = (self.this.clone(), page.clone());
         sheet.connect_draw(move |_, cr| {
-            if let Some(selection) = weak.upgrade().and_then(|pages| pages.selection.get())
+            let Some(pages) = weak.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            // Like a marker pen, which leaves the text readable.
+            cr.set_operator(cairo::Operator::Multiply);
+            let mut result = Ok(());
+            for found in pages.highlights.borrow().iter() {
+                if found.page != index {
+                    continue;
+                }
+                if pages.found.get().current == Some(found.index) {
+                    cr.set_source_rgb(1.0, 0.59, 0.2);
+                } else {
+                    cr.set_source_rgb(1.0, 0.88, 0.54);
+                }
+                let area = found.area;
+                cr.rectangle(
+                    area.x1 * scale,
+                    area.y1 * scale,
+                    (area.x2 - area.x1) * scale,
+                    (area.y2 - area.y1) * scale,
+                );
+                result = result.and(cr.fill());
+            }
+            if let Some(selection) = pages.selection.get()
                 && let Some(area) = selection.on_page(index, page.width, page.height)
             {
-                // Like a marker pen, which leaves the text readable.
-                cr.set_operator(cairo::Operator::Multiply);
                 cr.set_source_rgb(0.65, 0.81, 1.0);
                 for area in page.selected_region(area, selection.style, scale) {
                     cr.rectangle(
@@ -479,9 +644,10 @@ impl Pages {
                         area.height().into(),
                     );
                 }
-                if let Err(error) = cr.fill() {
-                    eprintln!("Could not draw the selection: {error}");
-                }
+                result = result.and(cr.fill());
+            }
+            if let Err(error) = result {
+                eprintln!("Could not draw the marks: {error}");
             }
             glib::Propagation::Proceed
         });
@@ -592,7 +758,7 @@ impl Pages {
 
     fn set_selection(&self, selection: Option<Selection>) {
         if self.selection.replace(selection) != selection {
-            self.sheets.foreach(|sheet| sheet.queue_draw());
+            self.redraw();
         }
     }
 

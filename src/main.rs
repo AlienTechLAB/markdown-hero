@@ -1,5 +1,7 @@
 mod editor;
 mod files;
+mod find;
+mod find_bar;
 mod highlight;
 mod history;
 mod links;
@@ -12,6 +14,8 @@ mod webkit;
 
 use editor::Editor;
 use files::Files;
+use find::{Query, Step};
+use find_bar::{FindBar, Request};
 use gtk::prelude::*;
 use gtk::{gdk_pixbuf, gio, glib};
 use history::{Direction, Entry, History};
@@ -48,6 +52,10 @@ fn main() -> glib::ExitCode {
             ("win.save", &["<Ctrl>s"]),
             ("win.copy", &["<Ctrl>c"]),
             ("win.select-all", &["<Ctrl>a"]),
+            ("win.find", &["<Ctrl>f"]),
+            ("win.replace", &["<Ctrl>h"]),
+            ("win.find-next", &["F3"]),
+            ("win.find-previous", &["<Shift>F3"]),
             ("win.edit", &["<Ctrl>e"]),
             ("win.pages", &["F9"]),
             ("win.sidebar", &["<Ctrl>b"]),
@@ -79,6 +87,14 @@ fn main() -> glib::ExitCode {
     app.run()
 }
 
+/// What is shown of a document.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum View {
+    Editor,
+    Pages,
+    Web,
+}
+
 struct Viewer {
     window: gtk::ApplicationWindow,
     header: gtk::HeaderBar,
@@ -88,6 +104,15 @@ struct Viewer {
     web: Rc<WebView>,
     pages: Rc<Pages>,
     editor: Editor,
+    find_bar: Rc<FindBar>,
+    find: gio::SimpleAction,
+    replace: gio::SimpleAction,
+    /// Counts searches, to recognise outdated results.
+    search: Rc<Cell<u32>>,
+    /// A search that has to wait until the pages have been laid out.
+    waiting_step: Cell<Option<Step>>,
+    /// Whether to search again shortly, as the text has changed.
+    is_search_due: Cell<bool>,
     back: gio::SimpleAction,
     forward: gio::SimpleAction,
     print: gio::SimpleAction,
@@ -214,7 +239,17 @@ impl Viewer {
         }
         let paned = gtk::Paned::new(gtk::Orientation::Horizontal);
         paned.pack1(&sidebar, false, false);
-        paned.pack2(&stack, true, false);
+        let viewer = created.clone();
+        let find_bar = FindBar::new(move |request| {
+            let viewer = viewer.borrow().upgrade();
+            if let Some(viewer) = viewer {
+                viewer.handle_find(request);
+            }
+        });
+        let document = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        document.add(find_bar.widget());
+        document.pack_start(&stack, true, true, 0);
+        paned.pack2(&document, true, false);
         paned.set_position(SIDEBAR_WIDTH);
         paned.show_all();
         sidebar.set_current_page(Some(PAGES_TAB));
@@ -240,6 +275,12 @@ impl Viewer {
             web,
             pages,
             editor,
+            find_bar,
+            find: gio::SimpleAction::new("find", None),
+            replace: gio::SimpleAction::new("replace", None),
+            search: Rc::default(),
+            waiting_step: Cell::default(),
+            is_search_due: Cell::default(),
             back: gio::SimpleAction::new("back", None),
             forward: gio::SimpleAction::new("forward", None),
             print: gio::SimpleAction::new("print", None),
@@ -294,7 +335,19 @@ impl Viewer {
         viewer.editor.connect_changed(move || {
             if let Some(viewer) = weak.upgrade() {
                 viewer.stale.set(true);
+                viewer.search_soon();
             }
+        });
+        let weak = Rc::downgrade(&viewer);
+        viewer.window.connect_key_press_event(move |_, event| {
+            if event.keyval() == gtk::gdk::keys::constants::Escape
+                && let Some(viewer) = weak.upgrade()
+                && viewer.find_bar.is_open()
+            {
+                viewer.handle_find(Request::Close);
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
         });
         let weak = Rc::downgrade(&viewer);
         viewer.editor.connect_modified_changed(move || {
@@ -332,6 +385,10 @@ impl Viewer {
         self.update_history();
         self.add_action(&self.back, |v| v.go(Direction::Back));
         self.add_action(&self.forward, |v| v.go(Direction::Forward));
+        self.find.set_enabled(false);
+        self.replace.set_enabled(false);
+        self.add_action(&self.find, |v| v.open_find(false));
+        self.add_action(&self.replace, |v| v.open_find(true));
         self.print.set_enabled(false);
         self.reload.set_enabled(false);
         self.save.set_enabled(false);
@@ -359,6 +416,8 @@ impl Viewer {
         for (name, run) in [
             ("open", Self::choose as fn(&Rc<Self>)),
             ("open-folder", Self::choose_folder),
+            ("find-next", |v| v.handle_find(Request::Next)),
+            ("find-previous", |v| v.handle_find(Request::Previous)),
             ("copy", |v| v.copy()),
             ("select-all", |v| v.select_all()),
             ("about", |v| v.show_about()),
@@ -475,24 +534,181 @@ impl Viewer {
         (response, selected, folder)
     }
 
-    fn copy(&self) {
+    fn view(&self) -> View {
         if self.is_editing() {
-            self.editor.copy();
+            View::Editor
         } else if self.is_paged() && !self.is_image() {
-            self.pages.copy();
+            View::Pages
         } else {
-            self.web.copy();
+            View::Web
+        }
+    }
+
+    /// The text field that is being used, if any.
+    fn focused_entry(&self) -> Option<gtk::Entry> {
+        self.window.focused_widget()?.downcast().ok()
+    }
+
+    fn copy(&self) {
+        if let Some(entry) = self.focused_entry() {
+            entry.copy_clipboard();
+            return;
+        }
+        match self.view() {
+            View::Editor => self.editor.copy(),
+            View::Pages => self.pages.copy(),
+            View::Web => self.web.copy(),
         }
     }
 
     fn select_all(&self) {
-        if self.is_editing() {
-            self.editor.select_all();
-        } else if self.is_paged() && !self.is_image() {
-            self.pages.select_all();
-        } else {
-            self.web.select_all();
+        if let Some(entry) = self.focused_entry() {
+            entry.select_region(0, -1);
+            return;
         }
+        match self.view() {
+            View::Editor => self.editor.select_all(),
+            View::Pages => self.pages.select_all(),
+            View::Web => self.web.select_all(),
+        }
+    }
+
+    fn open_find(&self, replace: bool) {
+        // Start with the selected text, as VS Code does.
+        let selected = match self.view() {
+            _ if self.focused_entry().is_some() => String::new(),
+            View::Editor => self.editor.selected_text(),
+            View::Pages => self.pages.selected_text(),
+            View::Web => String::new(),
+        };
+        let selected = selected.trim_end_matches('\n');
+        let is_usable = !selected.is_empty() && !selected.contains('\n');
+        if replace {
+            self.show_replace();
+        }
+        self.find_bar.open(is_usable.then_some(selected));
+        self.search(Step::Here);
+    }
+
+    /// Replacing only works in the editor.
+    fn show_replace(&self) {
+        if !self.is_editing() {
+            self.set_editing(true);
+        }
+        self.find_bar.set_replacing(true);
+    }
+
+    fn handle_find(&self, request: Request) {
+        match request {
+            Request::Next | Request::Previous if !self.find_bar.is_open() => {
+                if self.find.is_enabled() {
+                    self.open_find(false);
+                }
+            }
+            Request::Changed => self.search(Step::Here),
+            Request::Next => self.search(Step::Next),
+            Request::Previous => self.search(Step::Previous),
+            Request::ShowReplace(true) => {
+                self.show_replace();
+                self.find_bar.focus();
+            }
+            Request::ShowReplace(false) => self.find_bar.set_replacing(false),
+            Request::Replace | Request::ReplaceAll => {
+                if let (View::Editor, Ok(Some(query))) = (self.view(), self.find_bar.query(false)) {
+                    self.replace_found(&query, request == Request::ReplaceAll);
+                }
+            }
+            Request::Close => {
+                self.find_bar.close();
+                self.clear_found();
+                match self.view() {
+                    View::Editor => self.editor.focus(),
+                    View::Pages => self.pages.focus(),
+                    View::Web => self.web.widget().grab_focus(),
+                }
+            }
+        }
+    }
+
+    fn replace_found(&self, query: &Query, all: bool) {
+        let (replacement, preserve_case) = self.find_bar.replacement();
+        if all {
+            let count = self.editor.replace_all(query, &replacement, preserve_case);
+            // Leave the message until something else changes.
+            self.is_search_due.set(false);
+            self.search(Step::Stay);
+            self.find_bar.show_replaced(count);
+        } else {
+            self.editor.replace(query, &replacement, preserve_case);
+            self.search(Step::Here);
+        }
+    }
+
+    fn clear_found(&self) {
+        self.editor.clear_found();
+        self.pages.clear_found();
+        self.web.clear_found();
+    }
+
+    /// Searches the current view for the text in the find bar.
+    fn search(&self, step: Step) {
+        if !self.find_bar.is_open() {
+            return;
+        }
+        let search = self.search.get() + 1;
+        self.search.set(search);
+        let view = self.view();
+        let query = match self.find_bar.query(view == View::Pages) {
+            Ok(Some(query)) => query,
+            result => {
+                self.clear_found();
+                match result {
+                    Err(reason) => self.find_bar.show_invalid(&reason),
+                    Ok(_) => self.find_bar.show_empty(),
+                }
+                return;
+            }
+        };
+        match view {
+            View::Editor => self.find_bar.show_found(self.editor.find(&query, step)),
+            View::Pages => {
+                let found = self.pages.find(&query, step);
+                if self.is_laying_out.get() && found.count == 0 && step != Step::Stay {
+                    self.waiting_step.set(Some(step));
+                }
+                self.find_bar.show_found(found);
+            }
+            // The web view does not scroll while it is being printed.
+            View::Web if self.is_laying_out.get() => {
+                if step != Step::Stay {
+                    self.waiting_step.set(Some(step));
+                }
+            }
+            View::Web => {
+                let (latest, bar) = (self.search.clone(), self.find_bar.clone());
+                self.web.find(&query, step, move |found| {
+                    if latest.get() == search {
+                        bar.show_found(found);
+                    }
+                });
+            }
+        }
+    }
+
+    /// Searches again once the user stops typing in the editor.
+    fn search_soon(self: &Rc<Self>) {
+        if !self.is_editing() || !self.find_bar.is_open() || self.is_search_due.replace(true) {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local_once(std::time::Duration::from_millis(200), move || {
+            if let Some(viewer) = weak.upgrade()
+                && viewer.is_search_due.take()
+                && viewer.is_editing()
+            {
+                viewer.search(Step::Stay);
+            }
+        });
     }
 
     fn open_any(&self, path: &Path) {
@@ -785,13 +1001,14 @@ impl Viewer {
     }
 
     fn show_preview(&self) {
-        if self.is_paged() && !self.is_image() {
+        if self.view() == View::Pages {
             self.stack.set_visible_child(self.pages.sheets());
             self.pages.focus();
         } else {
             self.stack.set_visible_child(self.web.widget());
             self.web.widget().grab_focus();
         }
+        self.search(Step::Stay);
     }
 
     /// Prints the preview in the background to find out what its pages are.
@@ -822,6 +1039,7 @@ impl Viewer {
                 return;
             };
             viewer.is_laying_out.set(false);
+            let step = viewer.waiting_step.take().unwrap_or(Step::Stay);
             if viewer.layout.get() != layout {
                 viewer.lay_out_pages();
                 return;
@@ -835,6 +1053,9 @@ impl Viewer {
                     viewer.pages.show(pages, viewer.links.borrow().clone());
                     if let Some(id) = viewer.fragment.take() {
                         viewer.pages.scroll_to(&id);
+                    }
+                    if !viewer.is_editing() {
+                        viewer.search(step);
                     }
                 }
                 Err(error) => {
@@ -856,9 +1077,19 @@ impl Viewer {
         self.paged.set_enabled(!editing && !self.is_image());
         // While editing, the pages may be out of date too.
         self.pages.thumbnails().set_sensitive(!editing);
+        self.find.set_enabled(!self.is_image());
+        self.replace.set_enabled(self.edit.is_enabled());
+        self.find_bar.set_editable(self.edit.is_enabled());
+        if !editing {
+            self.find_bar.set_replacing(false);
+        }
+        if self.is_image() {
+            self.find_bar.close();
+        }
         if editing {
             self.stack.set_visible_child(self.editor.widget());
             self.editor.focus();
+            self.search(Step::Stay);
         } else {
             // An up-to-date preview keeps its scroll position.
             if self.stale.replace(false) {
@@ -1085,6 +1316,12 @@ fn menu() -> gio::Menu {
             "_Edit",
             &[
                 &[("_Copy", "win.copy"), ("Select _All", "win.select-all")],
+                &[
+                    ("_Find…", "win.find"),
+                    ("Find _Next", "win.find-next"),
+                    ("Find _Previous", "win.find-previous"),
+                    ("_Replace…", "win.replace"),
+                ],
                 &[("_Edit Document", "win.edit")],
             ],
         ),
@@ -1316,7 +1553,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(items, 17);
+        assert_eq!(items, 21);
 
         // Reloading picks up a change by another program.
         std::fs::write(&path, "# New\r\n").unwrap();
@@ -1886,5 +2123,218 @@ mod tests {
         assert!(opened() == web && (position() - below).abs() < 0.01);
 
         std::fs::remove_dir_all(&tree).unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs a display"]
+    fn finds_and_replaces() {
+        use gtk::gdk::{self, keys::constants as key};
+        let (viewer, folder) = start("find");
+        let run = |name: &str| viewer.window.lookup_action(name).unwrap().activate(None);
+        let bar = &viewer.find_bar;
+        let press = |widget: &gtk::Entry, key: gdk::keys::Key, state: gdk::ModifierType| {
+            let mut event = gdk::Event::new(gdk::EventType::KeyPress);
+            // SAFETY: this type of event is a GdkEventKey, and it takes over
+            // the reference to the window.
+            unsafe {
+                use gtk::glib::translate::*;
+                let raw: *mut gdk::ffi::GdkEvent = event.to_glib_none_mut().0;
+                let raw: *mut gdk::ffi::GdkEventKey = raw.cast();
+                (*raw).window = widget.window().unwrap().to_glib_full();
+                (*raw).keyval = *key;
+                (*raw).state = state.bits();
+            }
+            widget.event(&event);
+            settle();
+        };
+        let none = gdk::ModifierType::empty();
+        let (shift, alt) = (gdk::ModifierType::SHIFT_MASK, gdk::ModifierType::MOD1_MASK);
+        let control = gdk::ModifierType::CONTROL_MASK;
+        let (entry, replacement) = bar.entries();
+        // The entry waits a little before it reports a change.
+        let find = |text: &str, options: &str| {
+            bar.fill(text, options, "");
+            settle();
+            bar.status()
+        };
+        assert!(!viewer.find.is_enabled() && !viewer.replace.is_enabled());
+
+        let filler = "Some text.\n\n".repeat(100);
+        let contents = format!(
+            "# Apple pie\n\nAn apple, pine**apple** and\nAPPLE [juice](x.md).\n\n{filler}\
+             The last apple.\n\n```\napple_tart = 1\n```\n"
+        );
+        let path = folder.join("test.md");
+        std::fs::write(&path, &contents).unwrap();
+        viewer.open(&path);
+        wait_for_pages(&viewer, |count| count > 1);
+
+        // On the pages. Each view has the same text, apart from the markup.
+        let check_options = |words: [&str; 2]| {
+            // Where it starts depends on the match before.
+            let find = |text: &str, options: &str| {
+                let status = find(text, options);
+                status.split(" of ").last().unwrap().to_owned()
+            };
+            find("", "");
+            assert_eq!(find("apple", ""), "6");
+            assert_eq!(find("apple", "c"), "4");
+            assert_eq!(find("apple", "w"), words[0]);
+            assert_eq!(find("apple", "cw"), words[1]);
+            assert_eq!(find("a.ple", ""), "No results");
+            assert_eq!(find("a.ple", "r"), "6");
+            assert_eq!(find("a(ple", "r"), "Not valid");
+            assert_eq!(find("^The last", "r"), "1");
+            assert_eq!(find("", ""), "");
+        };
+        run("find");
+        settle();
+        assert!(bar.is_open() && !viewer.is_editing());
+        check_options(["4", "2"]);
+        // Words may be on different lines.
+        assert_eq!(find("and apple juice", ""), "1 of 1");
+        find("", "");
+        viewer.pages.scroll_to_top();
+        assert_eq!(find("apple", ""), "1 of 6");
+        screenshot(&viewer.window, "find-pages");
+        let y = || viewer.pages.state().2;
+        assert_eq!(y(), 0.0);
+        press(&entry, key::Return, none);
+        assert_eq!(bar.status(), "2 of 6");
+        press(&entry, key::Return, shift);
+        press(&entry, key::Return, shift);
+        assert_eq!(bar.status(), "6 of 6");
+        assert!(y() > 1000.0);
+        screenshot(&viewer.window, "find-pages-last");
+        run("find-next");
+        assert_eq!(bar.status(), "1 of 6");
+        run("find-previous");
+        press(&entry, key::c, alt);
+        assert_eq!(bar.status(), "4 of 4");
+        press(&entry, key::c, alt);
+        // Copying in the field takes the field's text.
+        run("select-all");
+        run("copy");
+        let clipboard = gtk::Clipboard::get(&gdk::SELECTION_CLIPBOARD);
+        assert_eq!(clipboard.wait_for_text().unwrap(), "apple");
+        // Reloading finds the same again.
+        run("reload");
+        settle();
+        wait_for_pages(&viewer, |count| count > 1);
+        assert_eq!(bar.status(), "6 results");
+        press(&entry, key::Escape, none);
+        run("find-next");
+        settle();
+        assert!(bar.is_open());
+
+        // In the web view.
+        viewer.set_paged(false);
+        settle();
+        check_options(["4", "2"]);
+        assert_eq!(find("and apple juice", ""), "1 of 1");
+        find("", "");
+        viewer.web.scroll_to(Rc::new(Cell::new(Some(0.0))));
+        settle();
+        assert_eq!(find("apple", ""), "1 of 6");
+        let position = || {
+            let position = viewer.web.position();
+            settle();
+            position.get().unwrap()
+        };
+        assert_eq!(position(), 0.0);
+        screenshot(&viewer.window, "find-web");
+        press(&entry, key::Return, shift);
+        assert_eq!(bar.status(), "6 of 6");
+        assert!(position() > 0.3);
+        screenshot(&viewer.window, "find-web-last");
+        press(&entry, key::Return, none);
+        press(&entry, key::Return, none);
+        assert_eq!(bar.status(), "2 of 6");
+        // Quotes and backslashes reach the page unharmed.
+        assert_eq!(find("\"'\\`${x}</script>", ""), "No results");
+        assert_eq!(find(r"\bapple\s\w+", "r"), "1 of 2");
+
+        // In the editor.
+        run("replace");
+        settle();
+        assert!(viewer.is_editing() && bar.is_replacing());
+        // The asterisks separate words here.
+        check_options(["5", "3"]);
+        let text = || viewer.editor.text();
+        let view = viewer.editor.widget().clone().downcast::<gtk::Bin>();
+        let view = view.unwrap().child().unwrap();
+        let buffer = view.downcast_ref::<gtk::TextView>().unwrap().buffer();
+        let buffer = buffer.unwrap();
+        buffer.place_cursor(&buffer.start_iter());
+        bar.fill("apple", "cp", "pear");
+        settle();
+        assert_eq!(bar.status(), "1 of 4");
+        assert_eq!(viewer.editor.selected_text(), "apple");
+        screenshot(&viewer.window, "find-editor");
+        press(&replacement, key::Return, none);
+        assert!(text().contains("An pear, pine**apple**"));
+        assert_eq!(bar.status(), "1 of 3");
+        press(&entry, key::c, alt);
+        press(&replacement, key::Return, control | alt);
+        assert_eq!(bar.status(), "5 replaced");
+        assert!(buffer.cursor_position() < 40);
+        assert!(text().starts_with("# Pear pie\n\nAn pear, pine**pear** and\nPEAR ["));
+        assert!(text().ends_with("The last pear.\n\n```\npear_tart = 1\n```\n"));
+        assert_eq!(text().matches("Some text.").count(), 100);
+        // Replacing everything is one step to undo.
+        view.emit_by_name::<()>("undo", &[]);
+        settle();
+        assert_eq!(text().matches("pear").count(), 1);
+        bar.fill(r"(\w+)\.$", "r", r"$1!");
+        settle();
+        press(&replacement, key::Return, control | alt);
+        assert_eq!(bar.status(), "101 replaced");
+        assert!(text().contains("Some text!\n") && text().contains("The last apple!\n"));
+        // The results follow the text.
+        let status = find("apple", "");
+        assert!(status.ends_with(" of 5"), "{status}");
+        buffer.insert(&mut buffer.end_iter(), "apple");
+        settle();
+        assert!(bar.status().ends_with("6"), "{}", bar.status());
+
+        // The preview has the new text, and no fields for replacing.
+        viewer.set_paged(true);
+        viewer.set_editing(false);
+        settle();
+        wait_for_pages(&viewer, |count| count > 1);
+        assert!(!bar.is_replacing());
+        assert_eq!(bar.status(), "6 results");
+        press(&entry, key::Return, none);
+        assert_eq!(bar.status(), "4 of 6");
+        // Ctrl+F starts with the selected text.
+        run("select-all");
+        viewer.pages.focus();
+        viewer.handle_find(Request::Close);
+        assert!(!bar.is_open());
+        run("edit");
+        buffer.select_range(&buffer.start_iter(), &buffer.iter_at_offset(7));
+        run("find");
+        settle();
+        assert_eq!(entry.text(), "# Apple");
+        assert_eq!(bar.status(), "1 of 1");
+
+        // A large document stays quick.
+        let start = std::time::Instant::now();
+        buffer.set_text(&"apple and more words\n".repeat(20_000));
+        let took = start.elapsed();
+        let start = std::time::Instant::now();
+        bar.fill("apple", "", "pear");
+        viewer.search(Step::Here);
+        println!("LARGE loaded {took:?}, found {:?}", start.elapsed());
+        assert_eq!(bar.status(), "1 of 10000+");
+        let start = std::time::Instant::now();
+        viewer.handle_find(Request::ReplaceAll);
+        println!("LARGE replaced {:?}", start.elapsed());
+        assert_eq!(bar.status(), "20000 replaced");
+        let asked = answer(gtk::ResponseType::No);
+        viewer.window.close();
+        settle();
+        assert!(asked.get());
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }

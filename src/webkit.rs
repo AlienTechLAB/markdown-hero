@@ -3,6 +3,7 @@
 //! These are declared by hand and linked against the runtime library, so
 //! building does not require the libwebkit2gtk-4.1-dev package.
 
+use crate::find::{Found, MAX_MATCHES, Query, Step};
 use gtk::gio;
 use gtk::glib::{self, translate::*};
 use gtk::prelude::*;
@@ -202,6 +203,30 @@ impl WebView {
     fn execute(&self, command: &CStr) {
         // SAFETY: the view is live, and the command is copied.
         unsafe { webkit_web_view_execute_editing_command(self.ptr(), command.as_ptr()) };
+    }
+
+    /// Highlights what was found, and scrolls to the match that `step` leads
+    /// to. Calls `done` a little later.
+    pub fn find(&self, query: &Query, step: Step, done: impl FnOnce(Found) + 'static) {
+        let (pattern, flags) = query.script();
+        // The pattern comes last, as it may contain the other names.
+        let script = FIND
+            .replace("STEP", &format!("{step:?}"))
+            .replace("LIMIT", &MAX_MATCHES.to_string())
+            .replace("FLAGS", &quote(flags))
+            .replace("PATTERN", &quote(&pattern));
+        evaluate(&self.widget, &script, move |result| {
+            let result = result.unwrap_or_default() as usize;
+            done(Found {
+                count: result >> 20,
+                current: (result & 0xf_ffff).checked_sub(1),
+            });
+        });
+    }
+
+    pub fn clear_found(&self) {
+        let script = "delete document.documentElement.dataset.found; CSS.highlights.clear();";
+        evaluate(&self.widget, script, |_| ());
     }
 
     /// The current position. It arrives even if another page is loaded
@@ -446,6 +471,105 @@ fn evaluate(widget: &gtk::Widget, script: &str, done: impl FnOnce(Option<f64>) +
             Box::into_raw(Box::new(done)).cast(),
         );
     }
+}
+
+/// Marks everything that a query finds, and scrolls to one match. This
+/// follows `find::pick`. The current match is kept in the page itself, as
+/// variables do not last. Returns the number of matches and, in the lower bits,
+/// the current one counted from 1.
+const FIND: &str = r#"
+(() => {
+  const root = document.documentElement, blocks = new Map();
+  const block = element => {
+    if (!blocks.has(element)) {
+      const isInline = element !== document.body
+        && getComputedStyle(element).display.startsWith("inline");
+      blocks.set(element, isInline ? block(element.parentElement) : element);
+    }
+    return blocks.get(element);
+  };
+  const nodes = [], starts = [];
+  let text = "", last = null, node;
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  while ((node = walker.nextNode())) {
+    if (!node.parentElement.checkVisibility()) continue;
+    const parent = block(node.parentElement);
+    if (last && parent !== last) text += "\n";
+    last = parent;
+    starts.push(text.length);
+    nodes.push(node);
+    text += node.data;
+  }
+
+  let regex;
+  try { regex = new RegExp(PATTERN, FLAGS + "u"); }
+  catch { regex = new RegExp(PATTERN, FLAGS); }
+  const matches = [];
+  for (const match of text.matchAll(regex)) {
+    if (!match[0]) continue;
+    matches.push([match.index, match.index + match[0].length]);
+    if (matches.length === LIMIT) break;
+  }
+  let index = 0;
+  const range = ([start, end]) => {
+    const range = new Range();
+    while (index + 1 < nodes.length && starts[index + 1] <= start) index++;
+    range.setStart(nodes[index], Math.min(start - starts[index], nodes[index].length));
+    while (index + 1 < nodes.length && starts[index + 1] < end) index++;
+    range.setEnd(nodes[index], Math.min(end - starts[index], nodes[index].length));
+    return range;
+  };
+  const ranges = matches.map(range);
+
+  let at;
+  if (root.dataset.found) {
+    at = root.dataset.found.split(" ").map(Number);
+  } else {
+    const first = nodes.findIndex(node => {
+      const range = new Range();
+      range.selectNodeContents(node);
+      return range.getBoundingClientRect().bottom > 0;
+    });
+    at = first < 0 ? [0, 0] : [starts[first], starts[first]];
+  }
+  let current = {
+    Stay: () => matches.findIndex(m => m[0] === at[0] && m[1] === at[1]),
+    Here: () => Math.max(matches.findIndex(m => m[0] >= at[0]), 0),
+    Next: () => Math.max(matches.findIndex(m => m[0] >= at[1]), 0),
+    Previous: () => {
+      const before = matches.findLastIndex(m => m[1] <= at[0]);
+      return before < 0 ? matches.length - 1 : before;
+    },
+  }.STEP();
+  if (!matches.length) current = -1;
+
+  CSS.highlights.set("found", new Highlight(...ranges));
+  const highlight = new Highlight(...ranges.slice(current, current + 1).filter(() => current >= 0));
+  highlight.priority = 1;
+  CSS.highlights.set("found-current", highlight);
+  if (current >= 0 && "STEP" !== "Stay") {
+    root.dataset.found = matches[current].join(" ");
+    const area = ranges[current].getBoundingClientRect();
+    if (area.top < 0 || area.bottom > innerHeight) scrollBy(0, area.top - innerHeight / 3);
+    // Long lines of code scroll by themselves.
+    const code = ranges[current].startContainer.parentElement.closest("pre");
+    if (code) {
+      const shown = code.getBoundingClientRect();
+      if (area.left < shown.left || area.right > shown.right)
+        code.scrollLeft += area.left - shown.left - shown.width / 3;
+    }
+  }
+  return matches.length * 1048576 + current + 1;
+})()
+"#;
+
+/// Quotes a text for JavaScript.
+fn quote(text: &str) -> String {
+    let mut quoted = String::from("\"");
+    for unit in text.encode_utf16() {
+        quoted += &format!("\\u{unit:04x}");
+    }
+    quoted + "\""
 }
 
 /// The default paper with wider margins, as GTK's are only about 6 mm. WebKit

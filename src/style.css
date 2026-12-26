@@ -43,6 +43,12 @@ body:has(> .source) { max-width: none; padding: 1rem; }
   .source .dark { display: block; }
 }
 
+/* What the find bar found, see webkit.rs. Not on paper. */
+@media screen {
+  ::highlight(found) { color: #000000; background: #ffe08a; }
+  ::highlight(found-current) { color: #000000; background: #ff9632; }
+}
+
 @media print {
   :root { color-scheme: light; }
   body { max-width: none; padding: 0; font-size: 11pt; }
