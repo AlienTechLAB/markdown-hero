@@ -32,6 +32,7 @@ unsafe extern "C" {
         result: *mut gio::ffi::GAsyncResult,
         error: *mut *mut glib::ffi::GError,
     ) -> *mut glib::gobject_ffi::GObject;
+    fn webkit_web_view_execute_editing_command(view: *mut c_void, command: *const c_char);
     fn webkit_web_view_new() -> *mut gtk::ffi::GtkWidget;
     fn webkit_web_view_get_settings(view: *mut c_void) -> *mut glib::gobject_ffi::GObject;
     fn webkit_web_view_load_html(view: *mut c_void, html: *const c_char, base: *const c_char);
@@ -188,6 +189,19 @@ impl WebView {
             }
             self.widget.event(&event);
         }
+    }
+
+    pub fn copy(&self) {
+        self.execute(c"Copy");
+    }
+
+    pub fn select_all(&self) {
+        self.execute(c"SelectAll");
+    }
+
+    fn execute(&self, command: &CStr) {
+        // SAFETY: the view is live, and the command is copied.
+        unsafe { webkit_web_view_execute_editing_command(self.ptr(), command.as_ptr()) };
     }
 
     /// The current position. It arrives even if another page is loaded

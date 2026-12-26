@@ -1,12 +1,14 @@
 //! Shows a document as sheets of paper, and as a list of thumbnails.
 
 use crate::links::Links;
-use crate::pdf::Page;
+use crate::pdf::{Page, Style};
+use crate::selection::{Point, Selection};
 use gtk::prelude::*;
 use gtk::{cairo, gdk, glib};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
+use std::time::Duration;
 
 const CSS: &str = "
 .page-sheets { background-color: shade(@theme_bg_color, 0.8); }
@@ -24,7 +26,24 @@ const SCREEN_SCALE: f64 = 96.0 / 72.0;
 const SHEETS_KEPT: usize = 6;
 const THUMBNAILS_KEPT: usize = 60;
 
+/// How far to move the pointer to start selecting, in pixels.
+const DRAG_THRESHOLD: f64 = 4.0;
+/// How often to scroll while selecting beyond the window.
+const SCROLL_INTERVAL: Duration = Duration::from_millis(30);
+
+/// Selecting text by moving the pointer with the button down.
+#[derive(Clone, Copy)]
+struct Drag {
+    start: Point,
+    style: Style,
+    /// Where the button went down, and where the pointer is now. Both are
+    /// positions in the window.
+    pressed: (f64, f64),
+    pointer: (f64, f64),
+}
+
 pub struct Pages {
+    this: Weak<Self>,
     list: gtk::ListBox,
     list_scroller: gtk::ScrolledWindow,
     sheets: gtk::Box,
@@ -40,6 +59,10 @@ pub struct Pages {
     reveal: Cell<bool>,
     /// A place to scroll to as soon as the sheets are tall enough.
     target: Cell<Option<Place>>,
+    selection: Cell<Option<Selection>>,
+    drag: Cell<Option<Drag>>,
+    /// Whether a timer is running to scroll while dragging.
+    is_scrolling: Cell<bool>,
 }
 
 /// A page index and how far down that page, as a fraction of its height.
@@ -71,7 +94,8 @@ impl Pages {
         // Lets the keyboard scroll the sheets.
         scroller.set_can_focus(true);
 
-        let pages = Rc::new(Self {
+        let pages = Rc::new_cyclic(|this| Self {
+            this: this.clone(),
             list,
             list_scroller,
             sheets,
@@ -84,6 +108,9 @@ impl Pages {
             thumbnail_width: Cell::new(THUMBNAIL_WIDTHS.0),
             reveal: Cell::new(false),
             target: Cell::new(None),
+            selection: Cell::new(None),
+            drag: Cell::new(None),
+            is_scrolling: Cell::new(false),
         });
         let weak = Rc::downgrade(&pages);
         pages.list_scroller.connect_size_allocate(move |_, area| {
@@ -143,6 +170,7 @@ impl Pages {
     /// Replaces the pages, staying at the same place if there were any.
     pub fn show(&self, pages: Vec<Page>, links: Rc<Links>) {
         let place = self.place();
+        self.selection.set(None);
         self.links.replace(links);
         self.pages.replace(pages.into_iter().map(Rc::new).collect());
         self.fill_list();
@@ -150,6 +178,7 @@ impl Pages {
     }
 
     pub fn clear(&self) {
+        self.selection.set(None);
         self.pages.take();
         self.fill_list();
         self.fill_sheets(None);
@@ -202,37 +231,57 @@ impl Pages {
     /// Clicks the first piece of text that belongs to a link.
     #[cfg(test)]
     pub fn click_link(&self, destination: &str) {
+        let (index, middle) = self.link_position(destination);
+        self.send(gdk::EventType::ButtonPress, index, middle);
+        self.send(gdk::EventType::ButtonRelease, index, middle);
+    }
+
+    /// The page with a link, and the middle of the link.
+    #[cfg(test)]
+    pub fn link_position(&self, destination: &str) -> (usize, (f64, f64)) {
         let links = self.links.borrow().clone();
         let pages = self.pages.borrow().clone();
-        let (sheet, area) = pages
+        let (index, area) = pages
             .iter()
             .enumerate()
             .find_map(|(index, page)| {
                 let mut texts = page.texts().iter();
                 let text = texts.find(|text| links.link(text.color) == Some(destination))?;
-                Some((self.sheets.children()[index].clone(), text.area))
+                Some((index, text.area))
             })
             .unwrap_or_else(|| {
                 let texts = pages[0].texts().iter().take(8);
                 let texts: Vec<_> = texts.map(|t| (t.color, links.link(t.color))).collect();
                 panic!("{destination} is not on the pages: {texts:?}")
             });
+        let middle = ((area.x1 + area.x2) / 2.0, (area.y1 + area.y2) / 2.0);
+        (index, middle)
+    }
+
+    /// Sends a pointer event to a position on a page, in points.
+    #[cfg(test)]
+    pub fn send(&self, kind: gdk::EventType, index: usize, (x, y): (f64, f64)) {
+        let sheet = self.sheets.children()[index].clone();
         let scale = self.scale();
-        for kind in [gdk::EventType::ButtonPress, gdk::EventType::ButtonRelease] {
-            let mut event = gdk::Event::new(kind);
-            // SAFETY: this type of event is a GdkEventButton, and it takes
-            // over the reference to the window.
-            unsafe {
-                use gtk::glib::translate::*;
-                let raw: *mut gdk::ffi::GdkEvent = event.to_glib_none_mut().0;
+        let mut event = gdk::Event::new(kind);
+        // SAFETY: the types of event belong to these structures, and the event
+        // takes over the reference to the window.
+        unsafe {
+            use gtk::glib::translate::*;
+            let raw: *mut gdk::ffi::GdkEvent = event.to_glib_none_mut().0;
+            if kind == gdk::EventType::MotionNotify {
+                let raw: *mut gdk::ffi::GdkEventMotion = raw.cast();
+                (*raw).window = sheet.window().unwrap().to_glib_full();
+                ((*raw).x, (*raw).y) = (x * scale, y * scale);
+                (*raw).state = gdk::ffi::GDK_BUTTON1_MASK;
+            } else {
                 let raw: *mut gdk::ffi::GdkEventButton = raw.cast();
                 (*raw).window = sheet.window().unwrap().to_glib_full();
-                (*raw).x = (area.x1 + area.x2) / 2.0 * scale;
-                (*raw).y = (area.y1 + area.y2) / 2.0 * scale;
+                ((*raw).x, (*raw).y) = (x * scale, y * scale);
                 (*raw).button = gdk::BUTTON_PRIMARY;
             }
-            sheet.event(&event);
         }
+        sheet.event(&event);
     }
 
     /// The number of pages, the selected one and the scroll position.
@@ -309,12 +358,13 @@ impl Pages {
     }
 
     fn fill_sheets(&self, place: Option<Place>) {
+        self.drag.set(None);
         self.sheets.foreach(|sheet| self.sheets.remove(sheet));
         let cache = Rc::new(Cache::new(SHEETS_KEPT));
         let pages = self.pages.borrow();
         for (index, page) in pages.iter().enumerate() {
             let sheet = paper(page, index, self.scale(), &cache);
-            self.connect_links(&sheet, page);
+            self.connect_pointer(&sheet, index, page);
             sheet.set_margin_start(GAP as i32);
             sheet.set_margin_end(GAP as i32);
             if index == 0 {
@@ -333,17 +383,18 @@ impl Pages {
         self.select_current();
     }
 
-    /// Makes the links on a sheet work.
-    fn connect_links(&self, sheet: &gtk::DrawingArea, page: &Rc<Page>) {
+    /// Makes the links and the text on a sheet react to the pointer.
+    fn connect_pointer(&self, sheet: &gtk::DrawingArea, index: usize, page: &Rc<Page>) {
         sheet.add_events(
             gdk::EventMask::POINTER_MOTION_MASK
                 | gdk::EventMask::BUTTON_PRESS_MASK
                 | gdk::EventMask::BUTTON_RELEASE_MASK,
         );
-        let (links, page, scale) = (self.links.borrow().clone(), page.clone(), self.scale());
+        let (links, scale) = (self.links.borrow().clone(), self.scale());
+        let linked = page.clone();
         let link_at = Rc::new(move |(x, y): (f64, f64)| {
             let (x, y) = (x / scale, y / scale);
-            let mut texts = page.texts().iter();
+            let mut texts = linked.texts().iter();
             let link = texts.find_map(|text| {
                 let link = links.link(text.color)?;
                 text.area.contains(x, y).then_some(link)
@@ -351,38 +402,245 @@ impl Pages {
             link.map(str::to_owned)
         });
 
-        let find = link_at.clone();
+        let set_cursor = |sheet: &gtk::DrawingArea, name: &str| {
+            if let Some(window) = sheet.window() {
+                window.set_cursor(gdk::Cursor::from_name(&sheet.display(), name).as_ref());
+            }
+        };
+        sheet.connect_realize(move |sheet| set_cursor(sheet, "text"));
+        let (weak, find) = (self.this.clone(), link_at.clone());
         sheet.connect_motion_notify_event(move |sheet, event| {
+            let Some(pages) = weak.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            if event.state().contains(gdk::ModifierType::BUTTON1_MASK) {
+                pages.drag(sheet, index, event.position());
+                return glib::Propagation::Proceed;
+            }
+            pages.drag.set(None);
             let link = find(event.position());
             if link.as_deref() != sheet.tooltip_text().as_deref() {
                 sheet.set_tooltip_text(link.as_deref());
-                let hand = link.and_then(|_| gdk::Cursor::from_name(&sheet.display(), "pointer"));
-                if let Some(window) = sheet.window() {
-                    window.set_cursor(hand.as_ref());
-                }
+                set_cursor(sheet, if link.is_some() { "pointer" } else { "text" });
             }
             glib::Propagation::Proceed
         });
         // A click has to start and end on the same link.
         let pressed = Rc::new(RefCell::new(None));
-        let (find, press) = (link_at.clone(), pressed.clone());
-        sheet.connect_button_press_event(move |_, event| {
+        let (weak, find, press) = (self.this.clone(), link_at.clone(), pressed.clone());
+        sheet.connect_button_press_event(move |sheet, event| {
             let is_left = event.button() == gdk::BUTTON_PRIMARY;
             press.replace(find(event.position()).filter(|_| is_left));
-            glib::Propagation::Proceed
-        });
-        let follow = self.follow.clone();
-        sheet.connect_button_release_event(move |_, event| {
-            let link = pressed.take();
-            if let Some(link) = link.filter(|_| event.button() == gdk::BUTTON_PRIMARY)
-                && link_at(event.position()).as_ref() == Some(&link)
-            {
-                // Following it may remove this sheet, so finish this first.
-                let follow = follow.clone();
-                glib::idle_add_local_once(move || follow(&link));
+            if let Some(pages) = weak.upgrade().filter(|_| is_left) {
+                pages.focus();
+                let style = match event.event_type() {
+                    gdk::EventType::DoubleButtonPress => Style::Word,
+                    gdk::EventType::TripleButtonPress => Style::Line,
+                    _ => Style::Glyph,
+                };
+                pages.start_drag(sheet, index, event.position(), style);
             }
             glib::Propagation::Proceed
         });
+        let weak = self.this.clone();
+        sheet.connect_button_release_event(move |_, event| {
+            let link = pressed.take();
+            if let Some(pages) = weak.upgrade()
+                && event.button() == gdk::BUTTON_PRIMARY
+            {
+                pages.drag.set(None);
+                if pages.selection.get().is_some() {
+                    // As usual on Linux, the middle button pastes it.
+                    pages.copy_to(&gdk::SELECTION_PRIMARY);
+                } else if let Some(link) = link
+                    && link_at(event.position()).as_ref() == Some(&link)
+                {
+                    // Following it may remove this sheet, so finish this first.
+                    let follow = pages.follow.clone();
+                    glib::idle_add_local_once(move || follow(&link));
+                }
+            }
+            glib::Propagation::Proceed
+        });
+
+        let (weak, page) = (self.this.clone(), page.clone());
+        sheet.connect_draw(move |_, cr| {
+            if let Some(selection) = weak.upgrade().and_then(|pages| pages.selection.get())
+                && let Some(area) = selection.on_page(index, page.width, page.height)
+            {
+                // Like a marker pen, which leaves the text readable.
+                cr.set_operator(cairo::Operator::Multiply);
+                cr.set_source_rgb(0.65, 0.81, 1.0);
+                for area in page.selected_region(area, selection.style, scale) {
+                    cr.rectangle(
+                        area.x().into(),
+                        area.y().into(),
+                        area.width().into(),
+                        area.height().into(),
+                    );
+                }
+                if let Err(error) = cr.fill() {
+                    eprintln!("Could not draw the selection: {error}");
+                }
+            }
+            glib::Propagation::Proceed
+        });
+    }
+
+    /// Converts a position on a sheet to one in the window. It is measured from
+    /// the middle of the sheets, as they may differ in width.
+    fn in_window(&self, sheet: &gtk::DrawingArea, index: usize, (x, y): (f64, f64)) -> (f64, f64) {
+        let top = self.extents().get(index).map_or(0.0, |extent| extent.0);
+        let middle = f64::from(sheet.allocated_width()) / 2.0;
+        (x - middle, top + y - self.scroller.vadjustment().value())
+    }
+
+    /// The nearest point on a page to a position in the window.
+    fn point_at(&self, (x, y): (f64, f64)) -> Option<Point> {
+        let (extents, scale) = (self.extents(), self.scale());
+        let y = y + self.scroller.vadjustment().value();
+        let index = extents
+            .iter()
+            .position(|&(top, height)| y < top + height + GAP / 2.0)
+            .or(extents.len().checked_sub(1))?;
+        let pages = self.pages.borrow();
+        let page = &pages[index];
+        Some(Point {
+            page: index,
+            x: (x / scale + page.width / 2.0).clamp(0.0, page.width),
+            y: ((y - extents[index].0) / scale).clamp(0.0, page.height),
+        })
+    }
+
+    fn start_drag(
+        &self,
+        sheet: &gtk::DrawingArea,
+        index: usize,
+        position: (f64, f64),
+        style: Style,
+    ) {
+        let pointer = self.in_window(sheet, index, position);
+        let Some(start) = self.point_at(pointer) else {
+            return;
+        };
+        self.drag.set(Some(Drag {
+            start,
+            style,
+            pressed: pointer,
+            pointer,
+        }));
+        // A single click selects nothing, but further ones do.
+        self.set_selection((style != Style::Glyph).then_some(Selection {
+            start,
+            end: start,
+            style,
+        }));
+        if !self.is_scrolling.replace(true) {
+            let weak = self.this.clone();
+            glib::timeout_add_local(SCROLL_INTERVAL, move || {
+                match weak.upgrade().filter(|pages| pages.scroll_drag()) {
+                    Some(_) => glib::ControlFlow::Continue,
+                    None => glib::ControlFlow::Break,
+                }
+            });
+        }
+    }
+
+    fn drag(&self, sheet: &gtk::DrawingArea, index: usize, position: (f64, f64)) {
+        if let Some(mut drag) = self.drag.get() {
+            drag.pointer = self.in_window(sheet, index, position);
+            self.drag.set(Some(drag));
+            self.select_dragged();
+        }
+    }
+
+    /// Selects everything up to the pointer.
+    fn select_dragged(&self) {
+        let Some(drag) = self.drag.get() else {
+            return;
+        };
+        let ((x, y), (old_x, old_y)) = (drag.pointer, drag.pressed);
+        if self.selection.get().is_none() && (x - old_x).hypot(y - old_y) < DRAG_THRESHOLD {
+            return;
+        }
+        let height = self.scroller.vadjustment().page_size();
+        if let Some(end) = self.point_at((x, y.clamp(0.0, height))) {
+            self.set_selection(Some(Selection {
+                start: drag.start,
+                end,
+                style: drag.style,
+            }));
+        }
+    }
+
+    /// Scrolls while the pointer is above or below the window. Returns whether
+    /// the user is still dragging.
+    fn scroll_drag(&self) -> bool {
+        let Some(drag) = self.drag.get() else {
+            self.is_scrolling.set(false);
+            return false;
+        };
+        let adjustment = self.scroller.vadjustment();
+        let y = drag.pointer.1;
+        let distance = y - y.clamp(0.0, adjustment.page_size());
+        if distance != 0.0 && self.selection.get().is_some() {
+            adjustment.set_value(adjustment.value() + distance * 0.3);
+            self.select_dragged();
+        }
+        true
+    }
+
+    fn set_selection(&self, selection: Option<Selection>) {
+        if self.selection.replace(selection) != selection {
+            self.sheets.foreach(|sheet| sheet.queue_draw());
+        }
+    }
+
+    pub fn select_all(&self) {
+        let last = self
+            .pages
+            .borrow()
+            .last()
+            .map(|page| (page.width, page.height));
+        if let Some((x, y)) = last {
+            self.set_selection(Some(Selection {
+                start: Point {
+                    page: 0,
+                    x: 0.0,
+                    y: 0.0,
+                },
+                end: Point {
+                    page: self.pages.borrow().len() - 1,
+                    x,
+                    y,
+                },
+                style: Style::Glyph,
+            }));
+        }
+    }
+
+    /// Copies the selected text, if any.
+    pub fn copy(&self) {
+        self.copy_to(&gdk::SELECTION_CLIPBOARD);
+    }
+
+    fn copy_to(&self, clipboard: &gdk::Atom) {
+        let text = self.selected_text();
+        if !text.is_empty() {
+            gtk::Clipboard::get(clipboard).set_text(&text);
+        }
+    }
+
+    pub fn selected_text(&self) -> String {
+        let Some(selection) = self.selection.get() else {
+            return String::new();
+        };
+        let pages = self.pages.borrow();
+        let texts = pages.iter().enumerate().filter_map(|(index, page)| {
+            let area = selection.on_page(index, page.width, page.height)?;
+            Some(page.selected_text(area, selection.style))
+        });
+        texts.collect::<Vec<_>>().join("\n")
     }
 
     /// The top and height of each sheet, in pixels.

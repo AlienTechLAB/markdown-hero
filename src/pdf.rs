@@ -28,6 +28,17 @@ unsafe extern "C" {
     ) -> glib::ffi::gboolean;
     fn poppler_page_get_text_attributes(page: *mut c_void) -> *mut glib::ffi::GList;
     fn poppler_page_free_text_attributes(list: *mut glib::ffi::GList);
+    fn poppler_page_get_selected_text(
+        page: *mut c_void,
+        style: c_int,
+        selection: *mut Rectangle,
+    ) -> *mut c_char;
+    fn poppler_page_get_selected_region(
+        page: *mut c_void,
+        scale: f64,
+        style: c_int,
+        selection: *mut Rectangle,
+    ) -> *mut cairo::ffi::cairo_region_t;
     fn poppler_page_render(page: *mut c_void, cr: *mut cairo::ffi::cairo_t);
 }
 
@@ -46,6 +57,15 @@ impl Rectangle {
     pub fn contains(&self, x: f64, y: f64) -> bool {
         (self.x1..self.x2).contains(&x) && (self.y1..self.y2).contains(&y)
     }
+}
+
+/// What to select at least. This is a PopplerSelectionStyle.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Style {
+    Glyph,
+    Word,
+    Line,
 }
 
 /// A PopplerTextAttributes.
@@ -166,6 +186,40 @@ impl Page {
             glib::ffi::g_free(areas.cast());
         }
         texts
+    }
+
+    /// The text from one corner of an area to the other.
+    pub fn selected_text(&self, mut area: Rectangle, style: Style) -> String {
+        // SAFETY: the page is alive, and the text belongs to the caller.
+        let text: Option<glib::GString> = unsafe {
+            from_glib_full(poppler_page_get_selected_text(
+                self.page.as_ptr().cast(),
+                style as c_int,
+                &mut area,
+            ))
+        };
+        text.map_or_else(String::new, Into::into)
+    }
+
+    /// Where that text is, in pixels at a scale.
+    pub fn selected_region(
+        &self,
+        mut area: Rectangle,
+        style: Style,
+        scale: f64,
+    ) -> Vec<cairo::RectangleInt> {
+        // SAFETY: as above.
+        let region = unsafe {
+            cairo::Region::from_raw_full(poppler_page_get_selected_region(
+                self.page.as_ptr().cast(),
+                scale,
+                style as c_int,
+                &mut area,
+            ))
+        };
+        (0..region.num_rectangles())
+            .map(|index| region.rectangle(index))
+            .collect()
     }
 
     /// Draws the page on white paper, one unit per point.

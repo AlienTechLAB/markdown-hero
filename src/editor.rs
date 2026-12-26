@@ -82,6 +82,14 @@ impl Editor {
         self.view.grab_focus();
     }
 
+    pub fn copy(&self) {
+        self.view.emit_by_name::<()>("copy-clipboard", &[]);
+    }
+
+    pub fn select_all(&self) {
+        self.view.emit_by_name::<()>("select-all", &[&true]);
+    }
+
     /// Replaces the document, which cannot be undone, and marks it unmodified.
     pub fn load(&self, text: &str, path: &Path) {
         highlight::set_language(&self.buffer, path, text);

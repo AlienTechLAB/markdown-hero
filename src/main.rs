@@ -6,6 +6,7 @@ mod links;
 mod pages;
 mod pdf;
 mod render;
+mod selection;
 mod source;
 mod webkit;
 
@@ -43,7 +44,10 @@ fn main() -> glib::ExitCode {
             ("win.back", &["<Alt>Left"][..]),
             ("win.forward", &["<Alt>Right"]),
             ("win.open", &["<Ctrl>o"]),
+            ("win.open-folder", &["<Ctrl><Shift>o"]),
             ("win.save", &["<Ctrl>s"]),
+            ("win.copy", &["<Ctrl>c"]),
+            ("win.select-all", &["<Ctrl>a"]),
             ("win.edit", &["<Ctrl>e"]),
             ("win.pages", &["F9"]),
             ("win.sidebar", &["<Ctrl>b"]),
@@ -142,9 +146,7 @@ impl Viewer {
         reload.set_action_name(Some("win.reload"));
 
         let paged = gtk::ToggleButton::with_label("Page View");
-        paged.set_tooltip_text(Some(
-            "Show the preview as printed pages (F9)\nTurn off to select text",
-        ));
+        paged.set_tooltip_text(Some("Show the preview as printed pages (F9)"));
         paged.set_action_name(Some("win.pages"));
 
         let levels = gio::Menu::new();
@@ -171,17 +173,12 @@ impl Viewer {
         print.set_tooltip_text(Some("Print (Ctrl+P)"));
         print.set_action_name(Some("win.print"));
 
-        let about = gtk::Button::from_icon_name(Some("help-about-symbolic"), gtk::IconSize::Button);
-        about.set_tooltip_text(Some("About"));
-        about.set_action_name(Some("win.about"));
-
         let header = gtk::HeaderBar::new();
         header.set_show_close_button(true);
         header.set_title(Some(APP_NAME));
         header.pack_start(&show_sidebar);
         header.pack_start(&travel);
         header.pack_start(&reload);
-        header.pack_end(&about);
         header.pack_end(&print);
         header.pack_end(&paged);
         header.pack_end(&zoom);
@@ -361,6 +358,9 @@ impl Viewer {
         self.window.add_action(&self.zoom);
         for (name, run) in [
             ("open", Self::choose as fn(&Rc<Self>)),
+            ("open-folder", Self::choose_folder),
+            ("copy", |v| v.copy()),
+            ("select-all", |v| v.select_all()),
             ("about", |v| v.show_about()),
             ("zoom-in", |v| v.set_zoom((v.web.zoom() * 1.1).min(5.0))),
             ("zoom-out", |v| v.set_zoom((v.web.zoom() / 1.1).max(0.3))),
@@ -418,6 +418,37 @@ impl Viewer {
         all.add_pattern("*");
         dialog.add_filter(all);
 
+        let (response, selected, folder) = self.run_chooser(&dialog);
+        let choice = match response {
+            gtk::ResponseType::Accept => selected,
+            OPEN_FOLDER => folder,
+            _ => None,
+        };
+        if let Some(path) = choice {
+            self.open_any(&path);
+        }
+    }
+
+    fn choose_folder(self: &Rc<Self>) {
+        let dialog = gtk::FileChooserDialog::new(
+            Some("Open Folder"),
+            Some(&self.window),
+            gtk::FileChooserAction::SelectFolder,
+        );
+        dialog.add_button("Cancel", gtk::ResponseType::Cancel);
+        dialog.add_button("Open", gtk::ResponseType::Accept);
+        dialog.set_default_response(gtk::ResponseType::Accept);
+        if let (gtk::ResponseType::Accept, _, Some(folder)) = self.run_chooser(&dialog) {
+            self.open_folder(&folder);
+        }
+    }
+
+    /// Shows a file dialog. Returns the answer, the selected item, and the
+    /// selected folder or else the one shown.
+    fn run_chooser(
+        &self,
+        dialog: &gtk::FileChooserDialog,
+    ) -> (gtk::ResponseType, Option<PathBuf>, Option<PathBuf>) {
         if let Some(folder) = self.path.borrow().as_deref().and_then(Path::parent) {
             dialog.set_current_folder(folder);
         }
@@ -439,15 +470,28 @@ impl Viewer {
             .clone()
             .filter(|path| path.is_dir())
             .or_else(|| dialog.current_folder());
-        // SAFETY: the dialog was created above and is not used again.
+        // SAFETY: both callers are done with the dialog.
         unsafe { dialog.destroy() };
-        let choice = match response {
-            gtk::ResponseType::Accept => selected,
-            OPEN_FOLDER => folder,
-            _ => None,
-        };
-        if let Some(path) = choice {
-            self.open_any(&path);
+        (response, selected, folder)
+    }
+
+    fn copy(&self) {
+        if self.is_editing() {
+            self.editor.copy();
+        } else if self.is_paged() && !self.is_image() {
+            self.pages.copy();
+        } else {
+            self.web.copy();
+        }
+    }
+
+    fn select_all(&self) {
+        if self.is_editing() {
+            self.editor.select_all();
+        } else if self.is_paged() && !self.is_image() {
+            self.pages.select_all();
+        } else {
+            self.web.select_all();
         }
     }
 
@@ -1028,12 +1072,22 @@ fn menu() -> gio::Menu {
         (
             "_File",
             &[
-                &[("_Open…", "win.open"), ("_Save", "win.save")][..],
+                &[
+                    ("_Open…", "win.open"),
+                    ("Open _Folder…", "win.open-folder"),
+                    ("_Save", "win.save"),
+                ][..],
                 &[("_Reload", "win.reload"), ("_Print…", "win.print")],
                 &[("_Close", "win.close")],
             ][..],
         ),
-        ("_Edit", &[&[("_Edit Document", "win.edit")]]),
+        (
+            "_Edit",
+            &[
+                &[("_Copy", "win.copy"), ("Select _All", "win.select-all")],
+                &[("_Edit Document", "win.edit")],
+            ],
+        ),
         (
             "_View",
             &[
@@ -1156,7 +1210,7 @@ mod tests {
 
     /// Goes to a folder in the next file dialog, selects one of its items if
     /// asked to, and presses Open Folder.
-    fn press_open_folder(folder: PathBuf, selected: Option<PathBuf>) {
+    fn press_open_folder(button: gtk::ResponseType, folder: PathBuf, selected: Option<PathBuf>) {
         let steps = Cell::new(0);
         glib::timeout_add_local(std::time::Duration::from_millis(700), move || {
             let dialog = gtk::Window::list_toplevels()
@@ -1175,7 +1229,7 @@ mod tests {
                     }
                 }
                 2 => {
-                    let button = dialog.widget_for_response(OPEN_FOLDER).unwrap();
+                    let button = dialog.widget_for_response(button).unwrap();
                     button.downcast::<gtk::Button>().unwrap().clicked();
                 }
                 // The button did not work.
@@ -1242,7 +1296,7 @@ mod tests {
         let titles = bar.downcast::<gtk::MenuBar>().unwrap().children();
         let title = titles[1].downcast_ref::<gtk::MenuItem>().unwrap();
         let submenu = title.submenu().unwrap().downcast::<gtk::Menu>().unwrap();
-        let edit = submenu.children().remove(0);
+        let edit = submenu.children().pop().unwrap();
         edit.downcast_ref::<gtk::MenuItem>().unwrap().activate();
         settle();
         assert!(viewer.is_editing());
@@ -1262,7 +1316,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(items, 14);
+        assert_eq!(items, 17);
 
         // Reloading picks up a change by another program.
         std::fs::write(&path, "# New\r\n").unwrap();
@@ -1415,11 +1469,17 @@ mod tests {
 
         // Open Folder opens the selected folder, or else the one shown.
         let root = || viewer.files.root().unwrap();
-        for selected in [Some(tree.join("Sub")), None] {
+        let accept = gtk::ResponseType::Accept;
+        for (action, button, selected) in [
+            ("open", OPEN_FOLDER, Some(tree.join("Sub"))),
+            ("open", OPEN_FOLDER, None),
+            ("open-folder", accept, Some(tree.join("Sub"))),
+            ("open-folder", accept, None),
+        ] {
             let expected = selected.as_ref().unwrap_or(&tree).clone();
             viewer.set_sidebar(false);
-            press_open_folder(tree.clone(), selected);
-            run("open");
+            press_open_folder(button, tree.clone(), selected);
+            run(action);
             // Twice, so that the helper notices that the dialog is gone.
             settle();
             settle();
@@ -1610,6 +1670,102 @@ mod tests {
         viewer.pages.click_link("../Sub");
         settle();
         assert_eq!(viewer.files.root(), Some(tree.join("Sub")));
+
+        // Selecting text on the pages.
+        use gtk::gdk::EventType;
+        let clipboard = || {
+            run("copy");
+            let clipboard = gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD);
+            clipboard
+                .wait_for_text()
+                .map(String::from)
+                .unwrap_or_default()
+        };
+        std::fs::write(
+            tree.join("text.md"),
+            format!(
+                "# Title here\n\nSome words with a [link](b.md) in them.\n\n\
+                 - First\n- Second\n\n```\nif x {{\n    indented\n}}\n```\n\n{filler}The end.\n"
+            ),
+        )
+        .unwrap();
+        viewer.open(&tree.join("text.md"));
+        wait_for_pages(&viewer, |count| count > 1);
+        run("select-all");
+        let text = clipboard();
+        println!("SELECTED {:?}", &text[..150]);
+        assert!(text.starts_with("Title here\n"), "{text}");
+        assert!(text.contains("Some words with a link in them."), "{text}");
+        assert!(text.trim_end().ends_with("The end."), "{text}");
+        assert_eq!(text.matches("Some text.").count(), 150);
+        settle();
+        screenshot(&viewer.window, "select-all");
+        // A click clears the selection, and copying keeps the old text.
+        viewer.pages.send(EventType::ButtonPress, 0, (5.0, 5.0));
+        viewer.pages.send(EventType::ButtonRelease, 0, (5.0, 5.0));
+        assert_eq!(viewer.pages.selected_text(), "");
+        assert_eq!(clipboard(), text);
+        // Dragging across two pages, forward and backward.
+        let (top, below) = ((0, (0.0, 0.0)), (1, (300.0, 200.0)));
+        for (from, to) in [(top, below), (below, top)] {
+            viewer.pages.send(EventType::ButtonPress, from.0, from.1);
+            // The pointer has to be inside the window.
+            viewer.pages.scroll_to_place((1, -0.2));
+            settle();
+            viewer.pages.send(EventType::MotionNotify, to.0, to.1);
+            viewer.pages.send(EventType::ButtonRelease, to.0, to.1);
+            let selected = viewer.pages.selected_text();
+            assert!(!selected.contains("The end."));
+            assert!(selected.matches("Some text.").count() > 5, "{selected}");
+        }
+        settle();
+        screenshot(&viewer.window, "select-drag");
+        viewer.pages.scroll_to_top();
+        settle();
+        // Holding the pointer below the window scrolls.
+        viewer.pages.send(EventType::ButtonPress, 0, (0.0, 0.0));
+        viewer
+            .pages
+            .send(EventType::MotionNotify, 0, (300.0, 850.0));
+        settle();
+        assert!(viewer.pages.state().2 > 300.0);
+        viewer
+            .pages
+            .send(EventType::ButtonRelease, 0, (300.0, 850.0));
+        let stopped = viewer.pages.state().2;
+        settle();
+        assert_eq!(viewer.pages.state().2, stopped);
+        assert!(viewer.pages.selected_text().starts_with("Title here\n"));
+        // Double and triple clicks, here on a link, which is not followed.
+        viewer.pages.scroll_to_top();
+        settle();
+        let link = viewer.pages.link_position("b.md");
+        for (kind, expected) in [
+            (EventType::DoubleButtonPress, "link"),
+            (
+                EventType::TripleButtonPress,
+                "Some words with a link in them.",
+            ),
+        ] {
+            viewer.pages.send(kind, link.0, link.1);
+            viewer.pages.send(EventType::ButtonRelease, link.0, link.1);
+            settle();
+            assert_eq!(clipboard().trim(), expected);
+            assert_eq!(opened(), tree.join("text.md"));
+        }
+        screenshot(&viewer.window, "select-line");
+        // The other views copy too.
+        viewer.set_paged(false);
+        settle();
+        run("select-all");
+        run("copy");
+        settle();
+        assert!(clipboard().contains("if x {\n    indented\n}"));
+        run("edit");
+        run("select-all");
+        assert!(clipboard().starts_with("# Title here\n"));
+        run("edit");
+        viewer.set_paged(true);
 
         // Back and forward, on the pages.
         let is_at = |path: &Path, y: f64| {
