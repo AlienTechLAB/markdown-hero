@@ -17,6 +17,21 @@ use std::rc::Rc;
     modifiers = "+verbatim"
 )]
 unsafe extern "C" {
+    fn webkit_web_view_evaluate_javascript(
+        view: *mut c_void,
+        script: *const c_char,
+        length: isize,
+        world: *const c_char,
+        source_uri: *const c_char,
+        cancellable: *mut gio::ffi::GCancellable,
+        callback: gio::ffi::GAsyncReadyCallback,
+        data: *mut c_void,
+    );
+    fn webkit_web_view_evaluate_javascript_finish(
+        view: *mut c_void,
+        result: *mut gio::ffi::GAsyncResult,
+        error: *mut *mut glib::ffi::GError,
+    ) -> *mut glib::gobject_ffi::GObject;
     fn webkit_web_view_new() -> *mut gtk::ffi::GtkWidget;
     fn webkit_web_view_get_settings(view: *mut c_void) -> *mut glib::gobject_ffi::GObject;
     fn webkit_web_view_load_html(view: *mut c_void, html: *const c_char, base: *const c_char);
@@ -44,6 +59,15 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
+#[link(
+    name = "libjavascriptcoregtk-4.1.so.0",
+    kind = "dylib",
+    modifiers = "+verbatim"
+)]
+unsafe extern "C" {
+    fn jsc_value_to_double(value: *mut c_void) -> f64;
+}
+
 // WebKitPolicyDecisionType and WebKitNavigationType values.
 const POLICY_NAVIGATION: c_int = 0;
 const POLICY_NEW_WINDOW: c_int = 1;
@@ -54,12 +78,27 @@ const LOAD_FINISHED: c_int = 3;
 /// Page margins suggested in the print dialog.
 const MARGIN_MM: f64 = 18.0;
 
-/// A web view with JavaScript turned off.
-#[derive(Clone)]
-pub struct WebView(gtk::Widget);
+/// A web view that ignores the JavaScript in documents.
+pub struct WebView {
+    widget: gtk::Widget,
+    /// The number of the last page to be loaded.
+    load: Cell<u32>,
+    /// Where that page should be. This also answers for the page while it is
+    /// not ready to do so itself.
+    target: RefCell<Position>,
+    /// The position before the last click or key press.
+    before_input: RefCell<Position>,
+    is_printing: Cell<bool>,
+    /// Whether to scroll to the target when printing is done.
+    is_scroll_due: Cell<bool>,
+}
+
+/// How far down a page is scrolled, as a fraction of its height. This is filled
+/// in a little later.
+pub type Position = Rc<Cell<Option<f64>>>;
 
 impl WebView {
-    pub fn new() -> Self {
+    pub fn new() -> Rc<Self> {
         assert!(gtk::is_initialized_main_thread());
         // SAFETY: GTK is initialised, and the new widget's floating reference
         // is sunk by from_glib_none. The settings object is owned by the view.
@@ -69,81 +108,225 @@ impl WebView {
                 from_glib_none(webkit_web_view_get_settings(widget.as_ptr().cast()));
             (widget, settings)
         };
-        settings.set_property("enable-javascript", false);
+        // This removes all scripts from documents. Only the viewer's own ones
+        // for scrolling can run.
+        settings.set_property("enable-javascript-markup", false);
         // The default menu offers browser items such as Back and Reload.
         widget.connect_local("context-menu", false, |_| Some(true.to_value()));
-        Self(widget)
+        let view = Rc::new(Self {
+            widget,
+            load: Cell::default(),
+            target: RefCell::default(),
+            before_input: RefCell::default(),
+            is_printing: Cell::default(),
+            is_scroll_due: Cell::default(),
+        });
+        let weak = Rc::downgrade(&view);
+        view.connect_loaded(move || {
+            if let Some(view) = weak.upgrade() {
+                view.scroll_to_target();
+            }
+        });
+        // These run before the web view handles the event.
+        for event in ["button-release-event", "key-press-event"] {
+            let weak = Rc::downgrade(&view);
+            view.widget.connect_local(event, false, move |_| {
+                if let Some(view) = weak.upgrade() {
+                    view.before_input.replace(view.position());
+                }
+                Some(false.to_value())
+            });
+        }
+        view
     }
 
     pub fn widget(&self) -> &gtk::Widget {
-        &self.0
+        &self.widget
     }
 
     fn ptr(&self) -> *mut c_void {
-        self.0.as_ptr().cast()
+        self.widget.as_ptr().cast()
     }
 
-    pub fn load_html(&self, html: &str, base_uri: &str) {
+    /// Shows a page, scrolled to a position that `position` returned before.
+    pub fn load_html(&self, html: &str, base_uri: &str, position: Option<Position>) {
+        // It is only read after loading, so that it has time to arrive.
+        self.target.replace(position.unwrap_or_default());
+        let load = self.load.get() + 1;
+        self.load.set(load);
+        // Lets scripts recognise the page, as events of an earlier one can
+        // still arrive. Their own variables do not last between calls.
+        let html = format!("{html}<!--{load} loading-->");
         // SAFETY: both strings are NUL-terminated copies that outlive the call.
         unsafe {
             webkit_web_view_load_html(self.ptr(), html.to_glib_none().0, base_uri.to_glib_none().0)
         }
     }
 
+    #[cfg(test)]
+    pub fn title(&self) -> Option<String> {
+        self.widget.property("title")
+    }
+
+    /// Clicks somewhere in the page.
+    #[cfg(test)]
+    pub fn click(&self, x: f64, y: f64) {
+        use gtk::gdk;
+        let seat = self.widget.display().default_seat().unwrap();
+        for kind in [gdk::EventType::ButtonPress, gdk::EventType::ButtonRelease] {
+            let mut event = gdk::Event::new(kind);
+            event.set_device(seat.pointer().as_ref());
+            // SAFETY: this type of event is a GdkEventButton, and it takes
+            // over the reference to the window.
+            unsafe {
+                let raw: *mut gdk::ffi::GdkEvent = event.to_glib_none_mut().0;
+                let raw: *mut gdk::ffi::GdkEventButton = raw.cast();
+                (*raw).window = self.widget.window().unwrap().to_glib_full();
+                (*raw).x = x;
+                (*raw).y = y;
+                (*raw).button = gdk::BUTTON_PRIMARY;
+            }
+            self.widget.event(&event);
+        }
+    }
+
+    /// The current position. It arrives even if another page is loaded
+    /// meanwhile.
+    pub fn position(&self) -> Position {
+        if self.is_printing.get() {
+            return self.target.borrow().clone();
+        }
+        let position = Position::default();
+        let (result, target) = (position.clone(), self.target.borrow().clone());
+        let script = format!(
+            "document.lastChild?.data === '{} ready'
+                ? scrollY / document.documentElement.scrollHeight : NaN",
+            self.load.get()
+        );
+        evaluate(&self.widget, &script, move |value| {
+            result.set(value.or_else(|| target.get()));
+        });
+        position
+    }
+
+    pub fn scroll_to(self: &Rc<Self>, position: Position) {
+        self.target.replace(position);
+        self.scroll_to_target();
+    }
+
+    /// Scrolls to the target, if the page is there already.
+    fn scroll_to_target(self: &Rc<Self>) {
+        if self.is_printing.get() {
+            // The page is laid out for paper, and does not scroll.
+            self.is_scroll_due.set(true);
+        } else if self.target.borrow().get().is_some() {
+            self.scroll_now();
+        } else {
+            // Scripts run in order, so a target that is still on its way will
+            // have arrived after this one.
+            let view = self.clone();
+            evaluate(&self.widget, "0", move |_| view.scroll_now());
+        }
+    }
+
+    fn scroll_now(&self) {
+        let position = self.target.borrow().get();
+        let scroll = position.map_or(String::new(), |position| {
+            format!("scrollTo(0, {position} * document.documentElement.scrollHeight);")
+        });
+        let load = self.load.get();
+        let script = format!(
+            "if (document.lastChild?.data.startsWith('{load} ')) {{
+                {scroll}
+                document.lastChild.data = '{load} ready';
+            }}"
+        );
+        evaluate(&self.widget, &script, |_| ());
+    }
+
+    /// The position before the last click or key press. The web view reports a
+    /// link to another section only after going there.
+    pub fn position_before_input(&self) -> Position {
+        self.before_input.borrow().clone()
+    }
+
     pub fn zoom(&self) -> f64 {
-        self.0.property("zoom-level")
+        self.widget.property("zoom-level")
     }
 
     pub fn set_zoom(&self, level: f64) {
-        self.0.set_property("zoom-level", level);
+        self.widget.set_property("zoom-level", level);
     }
 
     /// Calls `decide(uri, link_clicked)` before each navigation, which goes
     /// ahead only if it returns true.
     pub fn connect_navigation(&self, decide: impl Fn(&str, bool) -> bool + 'static) {
-        self.0.connect_local("decide-policy", false, move |args| {
-            let decision: glib::Object = args[1].get().expect("decision is an object");
-            let decision_ptr: *mut c_void = decision.as_ptr().cast();
-            // SAFETY: argument 2 is an enum by the signal's definition, and
-            // these two decision types are WebKitNavigationPolicyDecisions.
-            unsafe {
-                let kind = glib::gobject_ffi::g_value_get_enum(args[2].to_glib_none().0);
-                if kind != POLICY_NAVIGATION && kind != POLICY_NEW_WINDOW {
-                    return Some(false.to_value());
+        self.widget
+            .connect_local("decide-policy", false, move |args| {
+                let decision: glib::Object = args[1].get().expect("decision is an object");
+                let decision_ptr: *mut c_void = decision.as_ptr().cast();
+                // SAFETY: argument 2 is an enum by the signal's definition, and
+                // these two decision types are WebKitNavigationPolicyDecisions.
+                unsafe {
+                    let kind = glib::gobject_ffi::g_value_get_enum(args[2].to_glib_none().0);
+                    if kind != POLICY_NAVIGATION && kind != POLICY_NEW_WINDOW {
+                        return Some(false.to_value());
+                    }
+                    let action =
+                        webkit_navigation_policy_decision_get_navigation_action(decision_ptr);
+                    let uri =
+                        webkit_uri_request_get_uri(webkit_navigation_action_get_request(action));
+                    let uri = if uri.is_null() {
+                        String::new()
+                    } else {
+                        CStr::from_ptr(uri).to_string_lossy().into_owned()
+                    };
+                    let clicked = webkit_navigation_action_get_navigation_type(action)
+                        == NAVIGATION_LINK_CLICKED;
+                    if decide(&uri, clicked) && kind == POLICY_NAVIGATION {
+                        webkit_policy_decision_use(decision_ptr);
+                    } else {
+                        webkit_policy_decision_ignore(decision_ptr);
+                    }
                 }
-                let action = webkit_navigation_policy_decision_get_navigation_action(decision_ptr);
-                let uri = webkit_uri_request_get_uri(webkit_navigation_action_get_request(action));
-                let uri = if uri.is_null() {
-                    String::new()
-                } else {
-                    CStr::from_ptr(uri).to_string_lossy().into_owned()
-                };
-                let clicked =
-                    webkit_navigation_action_get_navigation_type(action) == NAVIGATION_LINK_CLICKED;
-                if decide(&uri, clicked) && kind == POLICY_NAVIGATION {
-                    webkit_policy_decision_use(decision_ptr);
-                } else {
-                    webkit_policy_decision_ignore(decision_ptr);
-                }
-            }
-            Some(true.to_value())
-        });
+                Some(true.to_value())
+            });
     }
 
     /// Calls `run` whenever a page and its images have finished loading.
     pub fn connect_loaded(&self, run: impl Fn() + 'static) {
-        self.0.connect_local("load-changed", false, move |args| {
-            // SAFETY: argument 1 is an enum by the signal's definition.
-            let event = unsafe { glib::gobject_ffi::g_value_get_enum(args[1].to_glib_none().0) };
-            if event == LOAD_FINISHED {
-                run();
-            }
-            None
-        });
+        self.widget
+            .connect_local("load-changed", false, move |args| {
+                // SAFETY: argument 1 is an enum by the signal's definition.
+                let event =
+                    unsafe { glib::gobject_ffi::g_value_get_enum(args[1].to_glib_none().0) };
+                if event == LOAD_FINISHED {
+                    run();
+                }
+                None
+            });
     }
 
     /// Prints to a PDF file without asking anything, then calls `done`.
-    pub fn print_to_pdf(&self, path: &Path, done: impl FnOnce(Result<(), glib::Error>) + 'static) {
+    pub fn print_to_pdf(
+        self: &Rc<Self>,
+        path: &Path,
+        done: impl FnOnce(Result<(), glib::Error>) + 'static,
+    ) {
+        // Answers for the page until it has been printed.
+        let position = self.position();
+        self.target.replace(position);
+        self.is_printing.set(true);
+        let weak = Rc::downgrade(self);
+        let done = move |result| {
+            if let Some(view) = weak.upgrade() {
+                view.is_printing.set(false);
+                if view.is_scroll_due.take() {
+                    view.scroll_to_target();
+                }
+            }
+            done(result);
+        };
         let settings = gtk::PrintSettings::new();
         // GTK's virtual printer goes by its translated name.
         settings.set_printer(&glib::dgettext(Some("gtk30"), "Print to File"));
@@ -202,6 +385,52 @@ impl WebView {
             webkit_print_operation_set_page_setup(operation_ptr, page_setup.to_glib_none().0);
             webkit_print_operation_run_dialog(operation_ptr, parent.to_glib_none().0);
         }
+    }
+}
+
+/// Runs a script of the viewer's own, and calls `done` with the number it
+/// returns, if any.
+fn evaluate(widget: &gtk::Widget, script: &str, done: impl FnOnce(Option<f64>) + 'static) {
+    type Done = Box<dyn FnOnce(Option<f64>)>;
+
+    unsafe extern "C" fn finish(
+        view: *mut glib::gobject_ffi::GObject,
+        result: *mut gio::ffi::GAsyncResult,
+        data: *mut c_void,
+    ) {
+        // SAFETY: `data` is the box from below, and this is called only once.
+        // The result is a JSCValue that belongs to the caller, or null.
+        unsafe {
+            let done = Box::from_raw(data.cast::<Done>());
+            let value = webkit_web_view_evaluate_javascript_finish(
+                view.cast(),
+                result,
+                std::ptr::null_mut(),
+            );
+            let number = if value.is_null() {
+                None
+            } else {
+                let value: glib::Object = from_glib_full(value);
+                Some(jsc_value_to_double(value.as_ptr().cast()))
+            };
+            done(number.filter(|number| number.is_finite()));
+        }
+    }
+
+    let done: Done = Box::new(done);
+    // SAFETY: the strings are copied, and `finish` takes over the box.
+    unsafe {
+        webkit_web_view_evaluate_javascript(
+            widget.as_ptr().cast(),
+            script.to_glib_none().0,
+            -1,
+            // Keeps clear of anything the document defines.
+            c"markdown-viewer".as_ptr(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            Some(finish),
+            Box::into_raw(Box::new(done)).cast(),
+        );
     }
 }
 

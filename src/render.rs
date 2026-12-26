@@ -8,7 +8,7 @@ const CSS: &str = include_str!("style.css");
 /// Renders GitHub-flavoured Markdown as a page.
 ///
 /// Raw HTML is kept because many READMEs rely on it. The page's content
-/// security policy, plus JavaScript being off in the web view, keeps it inert.
+/// security policy, plus the web view removing all scripts, keeps it inert.
 ///
 /// Also returns the links, to find them on the printed pages.
 pub fn document(markdown: &str) -> (String, Links) {

@@ -1,6 +1,7 @@
 mod editor;
 mod files;
 mod highlight;
+mod history;
 mod links;
 mod pages;
 mod pdf;
@@ -12,13 +13,14 @@ use editor::Editor;
 use files::Files;
 use gtk::prelude::*;
 use gtk::{gdk_pixbuf, gio, glib};
+use history::{Direction, Entry, History};
 use links::Links;
 use pages::Pages;
 use source::LineEnding;
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
-use webkit::WebView;
+use webkit::{Position, WebView};
 
 const APP_ID: &str = "local.MarkdownViewer";
 const APP_NAME: &str = "Markdown Viewer";
@@ -38,7 +40,9 @@ fn main() -> glib::ExitCode {
     let app = gtk::Application::new(Some(APP_ID), gio::ApplicationFlags::HANDLES_OPEN);
     app.connect_startup(|app| {
         for (action, keys) in [
-            ("win.open", &["<Ctrl>o"][..]),
+            ("win.back", &["<Alt>Left"][..]),
+            ("win.forward", &["<Alt>Right"]),
+            ("win.open", &["<Ctrl>o"]),
             ("win.save", &["<Ctrl>s"]),
             ("win.edit", &["<Ctrl>e"]),
             ("win.pages", &["F9"]),
@@ -77,9 +81,11 @@ struct Viewer {
     sidebar: gtk::Notebook,
     files: Rc<Files>,
     stack: gtk::Stack,
-    web: WebView,
+    web: Rc<WebView>,
     pages: Rc<Pages>,
     editor: Editor,
+    back: gio::SimpleAction,
+    forward: gio::SimpleAction,
     print: gio::SimpleAction,
     reload: gio::SimpleAction,
     save: gio::SimpleAction,
@@ -102,6 +108,9 @@ struct Viewer {
     links: RefCell<Rc<Links>>,
     /// The ID of the element to scroll to once the preview is ready.
     fragment: RefCell<Option<String>>,
+    /// The position to give the web view when it is next rendered.
+    scroll: RefCell<Option<Position>>,
+    history: History,
     /// Whether the text has changed since the preview was rendered.
     stale: Cell<bool>,
 }
@@ -115,6 +124,17 @@ impl Viewer {
         )));
         show_sidebar.set_tooltip_text(Some("Show the side panel (Ctrl+B)"));
         show_sidebar.set_action_name(Some("win.sidebar"));
+
+        let back = gtk::Button::from_icon_name(Some("go-previous-symbolic"), gtk::IconSize::Button);
+        back.set_tooltip_text(Some("Back to the previous document or page (Alt+Left)"));
+        back.set_action_name(Some("win.back"));
+        let forward = gtk::Button::from_icon_name(Some("go-next-symbolic"), gtk::IconSize::Button);
+        forward.set_tooltip_text(Some("Forward to the next document or page (Alt+Right)"));
+        forward.set_action_name(Some("win.forward"));
+        let travel = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        travel.style_context().add_class("linked");
+        travel.add(&back);
+        travel.add(&forward);
 
         let open = gtk::Button::with_label("Open");
         open.set_tooltip_text(Some("Open a file or a folder (Ctrl+O)"));
@@ -131,7 +151,7 @@ impl Viewer {
 
         let paged = gtk::ToggleButton::with_label("Page View");
         paged.set_tooltip_text(Some(
-            "Show the preview as printed pages (F9)\nTurn off to click links and select text",
+            "Show the preview as printed pages (F9)\nTurn off to select text",
         ));
         paged.set_action_name(Some("win.pages"));
 
@@ -171,6 +191,7 @@ impl Viewer {
         header.set_show_close_button(true);
         header.set_title(Some(APP_NAME));
         header.pack_start(&show_sidebar);
+        header.pack_start(&travel);
         header.pack_start(&open);
         header.pack_start(&reload);
         header.pack_start(&edit);
@@ -234,6 +255,8 @@ impl Viewer {
             web,
             pages,
             editor,
+            back: gio::SimpleAction::new("back", None),
+            forward: gio::SimpleAction::new("forward", None),
             print: gio::SimpleAction::new("print", None),
             reload: gio::SimpleAction::new("reload", None),
             save: gio::SimpleAction::new("save", None),
@@ -253,6 +276,8 @@ impl Viewer {
             line_ending: Cell::default(),
             links: RefCell::default(),
             fragment: RefCell::default(),
+            scroll: RefCell::default(),
+            history: History::default(),
             stale: Cell::new(false),
         });
         created.replace(Rc::downgrade(&viewer));
@@ -263,10 +288,15 @@ impl Viewer {
             weak.upgrade().is_some_and(|v| v.navigate(uri, clicked))
         });
         let weak = Rc::downgrade(&viewer);
-        viewer.pages.connect_picked(move || {
-            // Thumbnails lead to a page, so show the pages.
-            if let Some(viewer) = weak.upgrade().filter(|v| v.paged.is_enabled()) {
-                viewer.set_paged(true);
+        viewer.pages.connect_picked(move |index| {
+            if let Some(viewer) = weak.upgrade() {
+                viewer.jump(|| {
+                    // Thumbnails lead to a page, so show the pages.
+                    if viewer.paged.is_enabled() {
+                        viewer.set_paged(true);
+                    }
+                    viewer.pages.scroll_to_page(index);
+                });
             }
         });
         let weak = Rc::downgrade(&viewer);
@@ -307,12 +337,16 @@ impl Viewer {
                 "Press Open to choose a file or a folder.",
             ),
             "about:blank",
+            None,
         );
         viewer.window.show_all();
         viewer
     }
 
     fn add_actions(self: &Rc<Self>) {
+        self.update_history();
+        self.add_action(&self.back, |v| v.go(Direction::Back));
+        self.add_action(&self.forward, |v| v.go(Direction::Forward));
         self.print.set_enabled(false);
         self.reload.set_enabled(false);
         self.save.set_enabled(false);
@@ -471,9 +505,90 @@ impl Viewer {
 
     /// Opens a file and scrolls to the element with an ID.
     fn open_at(&self, path: &Path, fragment: Option<&str>) {
+        let from = self.here();
         if self.confirm_unsaved() && self.load(path) {
+            if let Some(from) = from.filter(|from| from.path != path) {
+                self.leave(from);
+            }
             self.fragment.replace(fragment.map(str::to_owned));
             self.set_editing(false);
+        }
+    }
+
+    /// The place being read, unless no document is open.
+    fn here(&self) -> Option<Entry> {
+        Some(Entry {
+            path: self.path.borrow().clone()?,
+            paged: self.is_paged(),
+            place: self.pages.place(),
+            fragment: self.fragment.borrow().clone(),
+            scroll: self.web.position(),
+        })
+    }
+
+    /// Remembers a place to go back to.
+    fn leave(&self, from: Entry) {
+        self.history.leave(from);
+        self.update_history();
+    }
+
+    fn update_history(&self) {
+        let has = |direction| self.history.next(direction).is_some();
+        self.back.set_enabled(has(Direction::Back));
+        self.forward.set_enabled(has(Direction::Forward));
+    }
+
+    /// Goes elsewhere on the pages, and remembers the old place if that is far
+    /// enough away.
+    fn jump(&self, run: impl FnOnce()) {
+        let from = self.here();
+        run();
+        let Some(from) = from else {
+            return;
+        };
+        let is_near = match (from.place, self.pages.place()) {
+            (Some((page, y)), Some((new_page, new_y))) => {
+                page == new_page && (y - new_y).abs() < 0.05
+            }
+            (from, to) => from == to,
+        };
+        if !is_near || from.paged != self.is_paged() {
+            self.leave(from);
+        }
+    }
+
+    fn go(&self, direction: Direction) {
+        let Some(entry) = self.history.next(direction) else {
+            return;
+        };
+        let from = self.here();
+        if from.as_ref().is_some_and(|from| from.path == entry.path) {
+            // Otherwise it might look as if nothing happened.
+            self.paged.set_state(&entry.paged.to_variant());
+        } else {
+            if !self.confirm_unsaved() {
+                return;
+            }
+            if !self.load(&entry.path) {
+                // Do not get stuck at a file that is gone.
+                self.history.skip(direction);
+                self.update_history();
+                return;
+            }
+        }
+        self.history.go(direction, from);
+        self.update_history();
+        // These wait for the pages if they have not been laid out yet.
+        if let Some(place) = entry.place {
+            self.pages.scroll_to_place(place);
+        }
+        let waiting = entry.fragment.filter(|id| !self.pages.scroll_to(id));
+        self.fragment.replace(waiting);
+        self.scroll.replace(Some(entry.scroll));
+        self.set_editing(false);
+        // The preview may not have needed rendering.
+        if let Some(position) = self.scroll.take() {
+            self.web.scroll_to(position);
         }
     }
 
@@ -503,10 +618,12 @@ impl Viewer {
         let path = gio::File::for_uri(address).path();
         if let Some(path) = path.filter(|_| address.starts_with("file:")) {
             if self.path.borrow().as_deref() == Some(&path) {
-                // Without a known element, this goes to the top like a browser.
-                if !fragment.is_some_and(|id| self.pages.scroll_to(&id)) {
-                    self.pages.scroll_to_top();
-                }
+                self.jump(|| {
+                    // Without a known element, go to the top like a browser.
+                    if !fragment.is_some_and(|id| self.pages.scroll_to(&id)) {
+                        self.pages.scroll_to_top();
+                    }
+                });
                 return;
             }
             if !path.exists() {
@@ -750,7 +867,7 @@ impl Viewer {
             // The web view scrolls there by itself.
             uri = format!("{uri}#{}", glib::Uri::escape_string(id, None, false));
         }
-        self.web.load_html(&html, &uri);
+        self.web.load_html(&html, &uri, self.scroll.take());
     }
 
     /// Shows in the title whether there are unsaved changes.
@@ -862,7 +979,15 @@ impl Viewer {
             .borrow()
             .as_ref()
             .map(|p| gio::File::for_path(p).uri());
-        if target == "about:blank" || current.is_some_and(|c| c == target) {
+        if target == "about:blank" {
+            return true;
+        }
+        if current.is_some_and(|c| c == target) {
+            // The web view goes to another section by itself.
+            if clicked && let Some(mut from) = self.here() {
+                from.scroll = self.web.position_before_input();
+                self.leave(from);
+            }
             return true;
         }
         if clicked {
@@ -1032,23 +1157,32 @@ mod tests {
         });
     }
 
-    #[test]
-    #[ignore = "needs a display"]
-    fn edits_and_saves() {
+    /// Opens a window, and creates a folder for test files.
+    fn start(name: &str) -> (Rc<Viewer>, PathBuf) {
         gtk::init().unwrap();
+        // The virtual display has no resolution, which confuses WebKit.
+        let settings = gtk::Settings::default().unwrap();
+        settings.set_gtk_xft_dpi(96 * 1024);
         let app = gtk::Application::new(None, gio::ApplicationFlags::NON_UNIQUE);
         app.register(gio::Cancellable::NONE).unwrap();
-        let folder = std::env::temp_dir().join(format!("markdown-viewer-{}", std::process::id()));
+        let folder = format!("markdown-viewer-{name}-{}", std::process::id());
+        let folder = std::env::temp_dir().join(folder);
         std::fs::create_dir_all(&folder).unwrap();
-        let path = folder.join("test.md");
-        std::fs::write(&path, "# One\r\n").unwrap();
-        let read = || std::fs::read_to_string(&path).unwrap();
-
         let viewer = Viewer::new(&app);
         // Tests run on a worker thread, but WebKit would destroy its shared
         // context on the main thread at exit, and abort. Keep it alive instead.
         let context: glib::Object = viewer.web.widget().property("web-context");
         std::mem::forget(context);
+        (viewer, folder)
+    }
+
+    #[test]
+    #[ignore = "needs a display"]
+    fn edits_and_saves() {
+        let (viewer, folder) = start("edits");
+        let path = folder.join("test.md");
+        std::fs::write(&path, "# One\r\n").unwrap();
+        let read = || std::fs::read_to_string(&path).unwrap();
         let run = |name: &str| viewer.window.lookup_action(name).unwrap().activate(None);
         let buffer = || {
             let scroller = viewer.editor.widget().clone();
@@ -1348,6 +1482,39 @@ mod tests {
         settle();
         assert!(viewer.is_paged() && viewer.edit.is_enabled());
 
+        // Files that cannot be saved faithfully are only shown.
+        std::fs::write(&path, b"caf\xe9").unwrap();
+        run("edit");
+        run("reload");
+        assert!(!viewer.is_editing() && !viewer.edit.is_enabled());
+
+        // Closing the window frees everything, even with pages on their way.
+        run("close");
+        let gone = Rc::downgrade(&viewer);
+        drop(viewer);
+        settle();
+        assert!(gone.upgrade().is_none());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    // GTK only works on one thread, so run each of these tests on its own.
+    #[test]
+    #[ignore = "needs a display"]
+    fn follows_links_and_goes_back() {
+        let (viewer, tree) = start("links");
+        let run = |name: &str| viewer.window.lookup_action(name).unwrap().activate(None);
+        let buffer = || {
+            let scroller = viewer.editor.widget().clone();
+            let view = scroller.downcast::<gtk::Bin>().unwrap().child().unwrap();
+            view.downcast::<gtk::TextView>().unwrap().buffer().unwrap()
+        };
+        let append = |text: &str| buffer().insert(&mut buffer().end_iter(), text);
+        let opened = || viewer.path.borrow().clone().unwrap();
+        std::fs::create_dir_all(tree.join("Sub")).unwrap();
+        std::fs::write(tree.join("b.md"), "# b.md").unwrap();
+        std::fs::write(tree.join("run"), "#!/bin/bash\necho done\n").unwrap();
+        assert!(!viewer.back.is_enabled() && !viewer.forward.is_enabled());
+
         // Links on the pages.
         let docs = tree.join("docs");
         std::fs::create_dir_all(&docs).unwrap();
@@ -1377,7 +1544,7 @@ mod tests {
         settle();
         wait_for_pages(&viewer, |count| count > 1);
         assert!(opened() == second && viewer.pages.state().2 > 1000.0);
-        assert_eq!(viewer.files.selected(), Some(second));
+        assert_eq!(viewer.files.selected(), Some(second.clone()));
         screenshot(&viewer.window, "links");
         open_first();
         viewer.pages.click_link("../run");
@@ -1387,21 +1554,125 @@ mod tests {
         viewer.pages.click_link("../Sub");
         settle();
         assert_eq!(viewer.files.root(), Some(tree.join("Sub")));
-        viewer.open(&path);
-        settle();
 
-        // Files that cannot be saved faithfully are only shown.
-        std::fs::write(&path, b"caf\xe9").unwrap();
+        // Back and forward, on the pages.
+        let is_at = |path: &Path, y: f64| {
+            wait_for_pages(&viewer, |count| count > 0);
+            let state = viewer.pages.state();
+            assert!(
+                opened() == path && (state.2 - y).abs() < 2.0,
+                "{state:?} {y}"
+            );
+        };
+        open_first();
+        viewer.pages.click_link("#below");
+        settle();
+        let below = viewer.pages.state().2;
+        viewer.pages.click(1);
+        settle();
+        let page = viewer.pages.state().2;
+        // Picking the same page again is not a new place.
+        viewer.pages.click(1);
+        settle();
+        viewer
+            .pages
+            .click_link("two%20b.md#far-%C5%BC%C3%B3%C5%82w");
+        settle();
+        wait_for_pages(&viewer, |count| count > 1);
+        let far = viewer.pages.state().2;
+        assert!(viewer.back.is_enabled() && !viewer.forward.is_enabled());
+        run("back");
+        is_at(&first, page);
+        assert_eq!(viewer.files.selected(), Some(first.clone()));
+        run("back");
+        is_at(&first, below);
+        run("back");
+        is_at(&first, 0.0);
+        run("forward");
+        is_at(&first, below);
+        run("forward");
+        run("forward");
+        is_at(&second, far);
+        assert!(viewer.back.is_enabled() && !viewer.forward.is_enabled());
+        screenshot(&viewer.window, "history");
+        // Without waiting for the pages in between.
+        run("back");
+        run("back");
+        run("forward");
+        run("forward");
+        is_at(&second, far);
+        run("back");
+        is_at(&first, page);
+        // Unsaved changes can be kept.
         run("edit");
-        run("reload");
-        assert!(!viewer.is_editing() && !viewer.edit.is_enabled());
-
-        // Closing the window frees everything, even with pages on their way.
-        run("close");
-        let gone = Rc::downgrade(&viewer);
-        drop(viewer);
+        append("more");
+        let asked = answer(gtk::ResponseType::Cancel);
+        run("forward");
+        assert!(asked.get() && viewer.is_editing() && opened() == first);
+        let asked = answer(gtk::ResponseType::No);
+        run("forward");
+        assert!(asked.get());
+        is_at(&second, far);
+        // A file that is gone does not get in the way.
+        run("back");
+        is_at(&first, page);
+        std::fs::remove_file(&second).unwrap();
+        let closed = answer(gtk::ResponseType::Close);
+        run("forward");
         settle();
-        assert!(gone.upgrade().is_none());
-        std::fs::remove_dir_all(&folder).unwrap();
+        assert!(closed.get() && opened() == first && !viewer.forward.is_enabled());
+
+        // The same in the web view, which also ignores scripts.
+        let web = docs.join("web.md");
+        let script = "<img src='data:x' onerror='document.title=1'>\
+                      <script>document.title=1</script>";
+        let link = "# [Below, a rather long link](#below)";
+        let contents = format!("{link}\n\n{filler}{script}\n\n## Below\n\n{filler}");
+        std::fs::write(&web, contents).unwrap();
+        let position = || {
+            let position = viewer.web.position();
+            settle();
+            position.get().unwrap()
+        };
+        run("pages");
+        viewer.open(&web);
+        settle();
+        settle();
+        assert_eq!(position(), 0.0);
+        viewer.web.click(150.0, 60.0);
+        settle();
+        let below = position();
+        assert!(below > 0.3, "{below}");
+        assert_ne!(viewer.web.title().as_deref(), Some("1"));
+        run("back");
+        assert_eq!(position(), 0.0);
+        run("forward");
+        assert!((position() - below).abs() < 0.01);
+        viewer.open(&tree.join("b.md"));
+        settle();
+        run("back");
+        settle();
+        assert!(opened() == web && (position() - below).abs() < 0.01);
+        assert!(!viewer.is_paged());
+        screenshot(&viewer.window, "web");
+        // Going back from a picked page shows the web view again.
+        viewer.pages.click(0);
+        settle();
+        assert!(viewer.is_paged());
+        run("back");
+        assert!(!viewer.is_paged() && (position() - below).abs() < 0.01);
+        // Leaving documents before they have loaded.
+        viewer.open(&tree.join("b.md"));
+        for direction in ["back", "forward", "back", "forward", "back"] {
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(30);
+            while std::time::Instant::now() < until {
+                gtk::main_iteration_do(false);
+            }
+            run(direction);
+        }
+        settle();
+        assert!(opened() == web && (position() - below).abs() < 0.01);
+
+        std::fs::remove_dir_all(&tree).unwrap();
     }
 }

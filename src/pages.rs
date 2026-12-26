@@ -43,7 +43,7 @@ pub struct Pages {
 }
 
 /// A page index and how far down that page, as a fraction of its height.
-type Place = (usize, f64);
+pub type Place = (usize, f64);
 
 impl Pages {
     /// Calls `follow` with the destination of each link the user clicks.
@@ -84,12 +84,6 @@ impl Pages {
             thumbnail_width: Cell::new(THUMBNAIL_WIDTHS.0),
             reveal: Cell::new(false),
             target: Cell::new(None),
-        });
-        let weak = Rc::downgrade(&pages);
-        pages.list.connect_row_activated(move |_, row| {
-            if let Some(pages) = weak.upgrade() {
-                pages.scroll_to_page(row.index() as usize);
-            }
         });
         let weak = Rc::downgrade(&pages);
         pages.list_scroller.connect_size_allocate(move |_, area| {
@@ -136,9 +130,10 @@ impl Pages {
         self.list_scroller.upcast_ref()
     }
 
-    /// Calls `run` when the user picks a thumbnail.
-    pub fn connect_picked(&self, run: impl Fn() + 'static) {
-        self.list.connect_row_activated(move |_, _| run());
+    /// Calls `run` with the page index when the user picks a thumbnail.
+    pub fn connect_picked(&self, run: impl Fn(usize) + 'static) {
+        self.list
+            .connect_row_activated(move |_, row| run(row.index() as usize));
     }
 
     pub fn focus(&self) {
@@ -183,8 +178,7 @@ impl Pages {
     }
 
     pub fn scroll_to_top(&self) {
-        self.target.set(Some((0, -1.0)));
-        self.scroll_to_target();
+        self.scroll_to_place((0, -1.0));
     }
 
     pub fn set_zoom(&self, level: f64) {
@@ -406,15 +400,19 @@ impl Pages {
     }
 
     /// The place at the top of the window, or the one about to be there.
-    fn place(&self) -> Option<Place> {
+    pub fn place(&self) -> Option<Place> {
         let y = self.scroller.vadjustment().value();
         self.target.get().or_else(|| place_at(&self.extents(), y))
     }
 
-    fn scroll_to_page(&self, index: usize) {
+    pub fn scroll_to_place(&self, place: Place) {
+        self.target.set(Some(place));
+        self.scroll_to_target();
+    }
+
+    pub fn scroll_to_page(&self, index: usize) {
         if let Some(&(_, height)) = self.extents().get(index) {
-            self.target.set(Some((index, -GAP / 2.0 / height)));
-            self.scroll_to_target();
+            self.scroll_to_place((index, -GAP / 2.0 / height));
         }
     }
 
