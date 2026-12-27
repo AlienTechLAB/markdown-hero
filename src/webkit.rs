@@ -36,6 +36,8 @@ unsafe extern "C" {
     ) -> *mut glib::gobject_ffi::GObject;
     fn webkit_web_view_execute_editing_command(view: *mut c_void, command: *const c_char);
     fn webkit_web_view_new() -> *mut gtk::ffi::GtkWidget;
+    fn webkit_web_view_get_context(view: *mut c_void) -> *mut c_void;
+    fn webkit_web_context_set_cache_model(context: *mut c_void, model: c_int);
     fn webkit_web_view_get_settings(view: *mut c_void) -> *mut glib::gobject_ffi::GObject;
     fn webkit_web_view_load_html(view: *mut c_void, html: *const c_char, base: *const c_char);
     fn webkit_navigation_policy_decision_get_navigation_action(
@@ -79,6 +81,8 @@ const POLICY_NEW_WINDOW: c_int = 1;
 const NAVIGATION_LINK_CLICKED: c_int = 0;
 // A WebKitLoadEvent value.
 const LOAD_FINISHED: c_int = 3;
+// A WebKitCacheModel value.
+const CACHE_NOTHING: c_int = 0;
 
 /// Page margins suggested in the print dialog.
 const MARGIN_MM: f64 = 18.0;
@@ -113,6 +117,12 @@ impl WebView {
                 from_glib_none(webkit_web_view_get_settings(widget.as_ptr().cast()));
             (widget, settings)
         };
+        // Otherwise, pictures would stay the same after they have changed.
+        // SAFETY: the view is live, and its context belongs to it.
+        unsafe {
+            let context = webkit_web_view_get_context(widget.as_ptr().cast());
+            webkit_web_context_set_cache_model(context, CACHE_NOTHING);
+        }
         // This removes all scripts from documents. Only the viewer's own ones
         // can run.
         settings.set_property("enable-javascript-markup", false);

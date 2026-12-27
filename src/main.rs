@@ -4080,6 +4080,60 @@ mod tests {
 
     #[test]
     #[ignore = "needs a display"]
+    fn reloads_pictures() {
+        let (viewer, folder) = start("pictures");
+        let run = |name: &str| viewer.window.lookup_action(name).unwrap().activate(None);
+        let path = folder.join("test.md");
+        let draw = |width: i32| {
+            // One picture is a kind of text, and the other is not.
+            let svg = format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='{width}' height='10'>\
+                 <rect width='{width}' height='10' fill='teal'/></svg>"
+            );
+            std::fs::write(folder.join("a.svg"), svg).unwrap();
+            let pixels = gdk_pixbuf::Pixbuf::new(gdk_pixbuf::Colorspace::Rgb, false, 8, width, 10);
+            pixels
+                .unwrap()
+                .savev(folder.join("b.png"), "png", &[])
+                .unwrap();
+        };
+        let widths = || {
+            let widths = Rc::new(RefCell::new(None));
+            let result = widths.clone();
+            viewer.web.read(
+                "[...document.images].map(image => image.naturalWidth).join()",
+                move |widths| {
+                    result.replace(widths);
+                },
+            );
+            settle();
+            widths.take().unwrap_or_default()
+        };
+        // Loading takes longer on a busy computer.
+        let expect = |expected: &str| {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while widths() != expected && std::time::Instant::now() < until {}
+            assert_eq!(widths(), expected);
+        };
+        std::fs::write(&path, "![a](a.svg)\n\n![b](b.png)\n").unwrap();
+        draw(100);
+        viewer.open(&path);
+        expect("100,100");
+        draw(200);
+        run("reload");
+        expect("200,200");
+        // While editing, too.
+        run("edit");
+        wait_for_formatted(&viewer);
+        draw(300);
+        run("reload");
+        wait_for_formatted(&viewer);
+        expect("300,300");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs a display"]
     fn fits_wide_content_on_the_sheet() {
         let (viewer, folder) = start("wide");
         let path = folder.join("wide.md");
