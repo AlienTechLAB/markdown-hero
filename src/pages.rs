@@ -67,6 +67,10 @@ pub struct Pages {
     list_scroller: gtk::ScrolledWindow,
     sheets: gtk::Box,
     scroller: gtk::ScrolledWindow,
+    /// The sheets with the page number below them.
+    panel: gtk::Box,
+    /// The current page and how many there are.
+    number: gtk::Label,
     pages: RefCell<Vec<Rc<Page>>>,
     links: RefCell<Rc<Links>>,
     /// Called with the destination of a clicked link.
@@ -119,12 +123,23 @@ impl Pages {
         // Lets the keyboard scroll the sheets.
         scroller.set_can_focus(true);
 
+        let number = gtk::Label::new(None);
+        number.set_margin_top(4);
+        number.set_margin_bottom(4);
+        // Hidden while there are no pages.
+        number.set_no_show_all(true);
+        let panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        panel.pack_start(&scroller, true, true, 0);
+        panel.pack_start(&number, false, false, 0);
+
         let pages = Rc::new_cyclic(|this| Self {
             this: this.clone(),
             list,
             list_scroller,
             sheets,
             scroller,
+            panel,
+            number,
             pages: RefCell::default(),
             links: RefCell::default(),
             follow: Rc::new(follow),
@@ -153,6 +168,14 @@ impl Pages {
             }
         });
         let weak = Rc::downgrade(&pages);
+        pages.list.connect_row_selected(move |_, row| {
+            if let Some(pages) = weak.upgrade()
+                && row.is_some()
+            {
+                pages.update_number();
+            }
+        });
+        let weak = Rc::downgrade(&pages);
         pages.list.connect_size_allocate(move |_, _| {
             if let Some(pages) = weak.upgrade()
                 && pages.reveal.take()
@@ -178,8 +201,9 @@ impl Pages {
         pages
     }
 
+    /// The sheets and the page number.
     pub fn sheets(&self) -> &gtk::Widget {
-        self.scroller.upcast_ref()
+        self.panel.upcast_ref()
     }
 
     pub fn thumbnails(&self) -> &gtk::Widget {
@@ -447,6 +471,13 @@ impl Pages {
         (self.list.children().len(), selected, y)
     }
 
+    /// The text below the sheets, if it is on the screen.
+    #[cfg(test)]
+    pub fn number(&self) -> Option<String> {
+        let number = &self.number;
+        number.is_mapped().then(|| number.text().into())
+    }
+
     #[cfg(test)]
     pub fn click(&self, index: i32) {
         self.list.row_at_index(index).unwrap().activate();
@@ -536,6 +567,15 @@ impl Pages {
         self.target.set(Some(place.unwrap_or((0, -1.0))));
         self.scroll_to_target();
         self.select_current();
+        self.update_number();
+    }
+
+    /// Shows which page is selected, below the sheets.
+    fn update_number(&self) {
+        let count = self.pages.borrow().len();
+        let current = self.list.selected_row().map_or(1, |row| row.index() + 1);
+        self.number.set_text(&format!("Page {current} of {count}"));
+        self.number.set_visible(count > 0);
     }
 
     /// Makes the links and the text on a sheet react to the pointer.

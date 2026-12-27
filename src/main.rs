@@ -2593,9 +2593,13 @@ mod tests {
         wait_for_pages(&viewer, |count| count > 1);
         let (count, selected, y) = viewer.pages.state();
         assert!(count > 20 && selected == Some(0) && y == 0.0, "{count} {y}");
+        let number = |page| Some(format!("Page {page} of {count}"));
+        assert_eq!(viewer.pages.number(), number(1));
         viewer.pages.click(count as i32 - 1);
         assert_eq!(viewer.pages.state().1, Some(count as i32 - 1));
+        assert_eq!(viewer.pages.number(), number(count));
         viewer.pages.click(15);
+        assert_eq!(viewer.pages.number(), number(16));
         let before = viewer.pages.state();
         assert_eq!(before.1, Some(15));
         // Refreshing and zooming stay on the same page.
@@ -2603,6 +2607,7 @@ mod tests {
         settle();
         settle();
         assert_eq!(viewer.pages.state(), before);
+        assert_eq!(viewer.pages.number(), number(16));
         run("zoom-in");
         settle();
         assert_eq!(viewer.pages.state().1, Some(15));
@@ -2630,6 +2635,8 @@ mod tests {
             viewer.stack.visible_child().as_ref(),
             Some(viewer.web.widget())
         );
+        settle();
+        assert_eq!(viewer.pages.number(), None);
         // Picking a thumbnail goes back to the pages.
         viewer.pages.click(3);
         settle();
@@ -2658,6 +2665,7 @@ mod tests {
         settle();
         wait_for_pages(&viewer, |count| count == 1);
         assert_eq!(viewer.pages.state(), (1, Some(0), 0.0));
+        assert_eq!(viewer.pages.number().unwrap(), "Page 1 of 1");
         std::fs::write(&path, section.repeat(4)).unwrap();
         viewer.open(&path);
         settle();
@@ -2688,6 +2696,7 @@ mod tests {
         viewer.open_any(&tree);
         settle();
         assert!(viewer.sidebar.is_visible());
+        assert_eq!(viewer.files.title(), "tree");
         assert_eq!(viewer.sidebar.current_page(), Some(FILES_TAB));
 
         // Open Folder opens the selected folder, or else the one shown.

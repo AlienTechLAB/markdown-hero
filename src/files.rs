@@ -124,7 +124,9 @@ struct Folder {
 }
 
 pub struct Files {
-    scroller: gtk::ScrolledWindow,
+    panel: gtk::Box,
+    /// The name of the folder, above its files.
+    title: gtk::Label,
     view: gtk::TreeView,
     store: gtk::TreeStore,
     root: RefCell<Option<PathBuf>>,
@@ -205,8 +207,23 @@ impl Files {
         scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
         scroller.add(&view);
 
+        let title = gtk::Label::new(None);
+        title.set_xalign(0.0);
+        title.set_ellipsize(pango::EllipsizeMode::Middle);
+        let attributes = pango::AttrList::new();
+        attributes.insert(pango::AttrInt::new_weight(pango::Weight::Bold));
+        title.set_attributes(Some(&attributes));
+        title.set_margin_start(8);
+        title.set_margin_end(8);
+        title.set_margin_top(6);
+        title.set_margin_bottom(6);
+        let panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        panel.add(&title);
+        panel.pack_start(&scroller, true, true, 0);
+
         let files = Rc::new(Self {
-            scroller,
+            panel,
+            title,
             view,
             store,
             root: RefCell::default(),
@@ -237,7 +254,7 @@ impl Files {
     }
 
     pub fn widget(&self) -> &gtk::Widget {
-        self.scroller.upcast_ref()
+        self.panel.upcast_ref()
     }
 
     pub fn set_changed(&self, changed: HashSet<PathBuf>) {
@@ -245,6 +262,11 @@ impl Files {
             self.changed.replace(changed);
             self.view.queue_draw();
         }
+    }
+
+    #[cfg(test)]
+    pub fn title(&self) -> String {
+        self.title.text().into()
     }
 
     #[cfg(test)]
@@ -261,6 +283,9 @@ impl Files {
     pub fn set_root(self: &Rc<Self>, folder: &Path) {
         self.folders.take();
         self.store.clear();
+        let name = folder.file_name().unwrap_or(folder.as_os_str());
+        self.title.set_text(&name.to_string_lossy());
+        self.title.set_tooltip_text(folder.to_str());
         self.root.replace(Some(folder.to_owned()));
         self.load(folder, None);
     }
