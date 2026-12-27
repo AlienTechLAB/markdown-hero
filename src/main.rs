@@ -11,6 +11,7 @@ mod history;
 mod links;
 mod pages;
 mod pdf;
+mod pictures;
 mod render;
 mod search_panel;
 mod selection;
@@ -29,6 +30,7 @@ use gtk::{gdk_pixbuf, gio, glib};
 use history::{Direction, Entry, History};
 use links::Links;
 use pages::Pages;
+use pictures::Pictures;
 use search_panel::SearchPanel;
 use source::LineEnding;
 use std::cell::{Cell, RefCell};
@@ -195,6 +197,7 @@ struct Viewer {
     monitor: RefCell<Option<gio::FileMonitor>>,
     is_check_due: Cell<bool>,
     change_bar: ChangeBar,
+    pictures: Pictures,
     /// Contents by another program that the user does not want to load.
     ignored: RefCell<Option<Vec<u8>>>,
     line_ending: Cell<LineEnding>,
@@ -387,6 +390,13 @@ impl Viewer {
             }
         });
         document.add(change_bar.widget());
+        let viewer = created.clone();
+        let pictures = Pictures::new(move || {
+            let viewer = viewer.borrow().upgrade();
+            if let Some(viewer) = viewer {
+                viewer.check_disk_soon();
+            }
+        });
         document.add(find_bar.widget());
         document.add(format_bar.widget());
         document.pack_start(&stack, true, true, 0);
@@ -459,6 +469,7 @@ impl Viewer {
             monitor: RefCell::default(),
             is_check_due: Cell::default(),
             change_bar,
+            pictures,
             ignored: RefCell::default(),
             line_ending: Cell::default(),
             links: RefCell::default(),
@@ -1518,20 +1529,41 @@ impl Viewer {
         });
     }
 
-    /// Offers to reload the file if another program has changed it.
+    /// Whether another program has changed the current file, unless the user
+    /// does not want to know.
+    fn is_changed_on_disk(&self, path: &Path) -> bool {
+        // A missing file may be about to be replaced, and cannot be reloaded.
+        std::fs::read(path).is_ok_and(|bytes| {
+            bytes != *self.on_disk.borrow() && Some(&bytes) != self.ignored.borrow().as_ref()
+        })
+    }
+
+    /// Offers to reload the file if another program has changed it, or else the
+    /// pictures in it.
     fn check_disk(&self) {
         let Some(path) = self.path.borrow().clone() else {
             return;
         };
-        // A missing file may be about to be replaced, and cannot be reloaded.
-        let is_changed = std::fs::read(&path).is_ok_and(|bytes| {
-            bytes != *self.on_disk.borrow() && Some(&bytes) != self.ignored.borrow().as_ref()
-        });
-        if is_changed {
+        if self.is_changed_on_disk(&path) {
             self.change_bar
-                .show(&name(&path), self.editor.is_modified());
-        } else {
-            self.change_bar.hide();
+                .show(&format!("{} has", name(&path)), self.editor.is_modified());
+            return;
+        }
+        // The text of the file does not show pictures.
+        let pictures = match self.mode.get() {
+            Mode::Source => Vec::new(),
+            _ => self.pictures.changed(),
+        };
+        match &pictures[..] {
+            [] => self.change_bar.hide(),
+            [picture] => {
+                let what = format!("The picture {} has", name(picture));
+                self.change_bar.show(&what, false);
+            }
+            _ => {
+                let what = format!("{} pictures have", pictures.len());
+                self.change_bar.show(&what, false);
+            }
         }
     }
 
@@ -1539,9 +1571,21 @@ impl Viewer {
         let Some(path) = self.path.borrow().clone() else {
             return;
         };
+        let is_changed = self.is_changed_on_disk(&path);
         if !reload {
-            self.ignored.replace(std::fs::read(&path).ok());
-            self.change_bar.hide();
+            if is_changed {
+                self.ignored.replace(std::fs::read(&path).ok());
+            } else {
+                self.pictures.ignore();
+            }
+            self.check_disk();
+            return;
+        }
+        if !is_changed {
+            // Showing the text again also loads the pictures, and keeps unsaved
+            // changes.
+            self.stale.set(true);
+            self.set_mode(self.mode.get());
             return;
         }
         // Do not lose something that was typed just now without a warning.
@@ -1634,6 +1678,7 @@ impl Viewer {
         }
         self.undone.take();
         self.ignored.take();
+        self.pictures.clear();
         self.watch(path);
         self.stale.set(true);
 
@@ -1896,6 +1941,8 @@ impl Viewer {
                 self.show_preview();
             }
         }
+        // Whether pictures matter depends on the mode.
+        self.check_disk();
     }
 
     fn show_formatted(&self, old: Mode) {
@@ -1912,7 +1959,9 @@ impl Viewer {
             self.web.position()
         };
         let uri = gio::File::for_path(path).uri();
-        self.web.load_html(&document.html(), &uri, Some(position));
+        let html = document.html();
+        self.pictures.watch(&html, &uri);
+        self.web.load_html(&html, &uri, Some(position));
         self.formatted.replace(Some(document));
         self.stack.set_visible_child(self.web.widget());
         self.web.widget().grab_focus();
@@ -1945,6 +1994,7 @@ impl Viewer {
         };
         self.links.replace(Rc::new(links));
         let mut uri = gio::File::for_path(path).uri().to_string();
+        self.pictures.watch(&html, &uri);
         if let Some(id) = self.fragment.borrow().as_deref() {
             // The web view scrolls there by itself.
             uri = format!("{uri}#{}", glib::Uri::escape_string(id, None, false));
@@ -1958,7 +2008,7 @@ impl Viewer {
         let modified = self.editor.is_modified();
         self.save.set_enabled(modified);
         if self.change_bar.is_visible() {
-            self.change_bar.show(&self.file_name(), modified);
+            self.check_disk();
         }
         let unsaved = self.unsaved_files();
         self.save_all.set_enabled(!unsaved.is_empty());
@@ -4101,7 +4151,7 @@ mod tests {
             let widths = Rc::new(RefCell::new(None));
             let result = widths.clone();
             viewer.web.read(
-                "[...document.images].map(image => image.naturalWidth).join()",
+                "[...document.images].slice(0, 2).map(image => image.naturalWidth).join()",
                 move |widths| {
                     result.replace(widths);
                 },
@@ -4115,20 +4165,83 @@ mod tests {
             while widths() != expected && std::time::Instant::now() < until {}
             assert_eq!(widths(), expected);
         };
-        std::fs::write(&path, "![a](a.svg)\n\n![b](b.png)\n").unwrap();
+        std::fs::write(
+            &path,
+            "![a](a.svg)\n\n<img src='b.png'> ![none](none.png)\n\nEnd\n",
+        )
+        .unwrap();
         draw(100);
         viewer.open(&path);
         expect("100,100");
         draw(200);
         run("reload");
         expect("200,200");
-        // While editing, too.
+        // The bar offers it, too, and does not lose unsaved changes.
+        let bar = &viewer.change_bar;
+        assert!(!bar.is_visible());
+        draw(250);
+        settle();
+        settle();
+        assert!(bar.is_visible());
+        assert_eq!(
+            bar.text(),
+            "2 pictures have been changed by another program."
+        );
+        screenshot(&viewer.window, "pictures");
+        bar.respond(true);
+        expect("250,250");
+        assert!(!bar.is_visible());
+        // Other programs often replace a file.
+        std::fs::copy(folder.join("b.png"), folder.join("new")).unwrap();
+        std::fs::rename(folder.join("new"), folder.join("b.png")).unwrap();
+        settle();
+        settle();
+        assert_eq!(
+            bar.text(),
+            "The picture b.png has been changed by another program."
+        );
+        bar.respond(false);
+        settle();
+        assert!(!bar.is_visible());
+
+        // While editing.
         run("edit");
         wait_for_formatted(&viewer);
         draw(300);
         run("reload");
         wait_for_formatted(&viewer);
         expect("300,300");
+        settle();
+        select_text(&viewer, "End");
+        type_text(&viewer, "Mine");
+        assert!(viewer.sync());
+        draw(350);
+        settle();
+        settle();
+        assert!(bar.is_visible() && !bar.text().contains("lost"));
+        // The file itself comes first.
+        std::fs::write(&path, "Other").unwrap();
+        settle();
+        settle();
+        assert!(bar.text().starts_with("test.md") && bar.text().contains("lost"));
+        bar.respond(false);
+        assert!(bar.is_visible() && bar.text().starts_with("2 pictures"));
+        bar.respond(true);
+        wait_for_formatted(&viewer);
+        expect("350,350");
+        assert!(viewer.editor.text().ends_with("Mine\n") && viewer.editor.is_modified());
+        // The text of the file does not show them, but the preview does.
+        run("source");
+        draw(400);
+        settle();
+        settle();
+        assert!(!bar.is_visible());
+        run("source");
+        expect("400,400");
+        settle();
+        assert!(!bar.is_visible());
+        let asked = answer(gtk::ResponseType::Yes);
+        assert!(viewer.save_all() && asked.get());
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

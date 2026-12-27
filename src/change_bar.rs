@@ -36,9 +36,10 @@ impl ChangeBar {
         self.bar.upcast_ref()
     }
 
-    /// Shows the bar, with a warning if reloading would lose changes.
-    pub fn show(&self, name: &str, loses_changes: bool) {
-        let mut text = format!("{name} has been changed by another program.");
+    /// Shows the bar, with a warning if reloading would lose changes. `what`
+    /// is the start of the sentence, such as "x.md has".
+    pub fn show(&self, what: &str, loses_changes: bool) {
+        let mut text = format!("{what} been changed by another program.");
         let style = self.reload.style_context();
         if loses_changes {
             text += " You have unsaved changes, which will be lost if you reload it.";

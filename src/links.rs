@@ -117,6 +117,28 @@ pub fn mark(html: &str) -> (String, Links) {
     (marked, links)
 }
 
+/// The addresses of all pictures in HTML.
+pub fn pictures(html: &str) -> Vec<String> {
+    let mut addresses = Vec::new();
+    let mut rest = html;
+    while let Some(start) = rest.find('<') {
+        rest = &rest[start..];
+        let is_picture = rest
+            .get(..5)
+            .is_some_and(|tag| tag[..4].eq_ignore_ascii_case("<img") && !tag.ends_with('>'));
+        let length = if is_picture || rest.starts_with("<!--") {
+            tag_length(rest)
+        } else {
+            1
+        };
+        if is_picture {
+            addresses.extend(attribute(&rest[..length], "src"));
+        }
+        rest = &rest[length..];
+    }
+    addresses
+}
+
 /// The length of the tag or comment at the start of `html`.
 fn tag_length(html: &str) -> usize {
     if html.starts_with("<!--") {
@@ -167,6 +189,13 @@ fn unescape(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pictures_are_found() {
+        let html = "<p>1 < 2 <img src=\"a.png\" alt=\"x > y\" /><IMG alt='' src='b&amp;c.svg'>\
+                    <!-- <img src=\"no.png\"> --><image src=\"no.png\"> &lt;img src=\"no.png\"&gt; <i";
+        assert_eq!(pictures(html), ["a.png", "b&c.svg"]);
+    }
 
     #[test]
     fn links_and_targets_can_be_found_by_colour() {
