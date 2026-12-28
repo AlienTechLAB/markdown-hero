@@ -16,6 +16,7 @@ mod render;
 mod search_panel;
 mod selection;
 mod source;
+mod theme;
 mod webkit;
 
 use change_bar::ChangeBar;
@@ -59,6 +60,7 @@ const SEARCH_TAB: u32 = 2;
 fn main() -> glib::ExitCode {
     let app = gtk::Application::new(Some(APP_ID), gio::ApplicationFlags::HANDLES_OPEN);
     app.connect_startup(|app| {
+        theme::set_up(app, theme::settings_file());
         for (action, keys) in [
             ("win.back", &["<Alt>Left"][..]),
             ("win.forward", &["<Alt>Right"]),
@@ -2314,6 +2316,11 @@ fn menu() -> gio::Menu {
                     ("_Normal Size", "win.zoom-reset"),
                 ],
                 &[("_Back", "win.back"), ("_Forward", "win.forward")],
+                &[
+                    ("_Light Theme", "app.theme::light"),
+                    ("_Dark Theme", "app.theme::dark"),
+                    ("Same _Theme as Desktop", "app.theme::desktop"),
+                ],
             ],
         ),
         ("_Help", &[&[("_About", "win.about")]]),
@@ -2522,12 +2529,18 @@ mod tests {
         let actions = viewer.window.list_actions();
         let model = menu();
         let mut items = 0;
+        let mut themes = Vec::new();
         for title in 0..model.n_items() {
             let submenu = model.item_link(title, "submenu").unwrap();
             for section in 0..submenu.n_items() {
                 let section = submenu.item_link(section, "section").unwrap();
                 for item in 0..section.n_items() {
                     let action = section.item_attribute_value(item, "action", None).unwrap();
+                    if action.str() == Some("app.theme") {
+                        let theme = section.item_attribute_value(item, "target", None);
+                        themes.push(theme.unwrap().get::<String>().unwrap());
+                        continue;
+                    }
                     let action = action.str().unwrap().strip_prefix("win.").unwrap();
                     assert!(actions.iter().any(|name| name == action), "{action}");
                     items += 1;
@@ -2535,6 +2548,7 @@ mod tests {
             }
         }
         assert_eq!(items, 26);
+        assert_eq!(themes, ["light", "dark", "desktop"]);
 
         // Reloading picks up a change by another program.
         std::fs::write(&path, "# New\r\n").unwrap();
@@ -4135,6 +4149,83 @@ mod tests {
             (View::Formatted, "Last\n")
         );
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs a display"]
+    fn switches_themes() {
+        // It would win over the settings.
+        // SAFETY: nothing else in this test uses the environment by now.
+        unsafe { std::env::remove_var("GTK_THEME") };
+        let (viewer, folder) = start("themes");
+        let app = viewer.window.application().unwrap();
+        let file = folder.join("config/settings.ini");
+        let set_up = || theme::set_up(&app, file.clone());
+        let state = || app.action_state("theme").unwrap().get::<String>().unwrap();
+        // Everything has to follow, including the web view.
+        let expect = |theme: &str, is_dark: bool| {
+            assert_eq!(state(), theme);
+            let query = "String(matchMedia('(prefers-color-scheme: dark)').matches)";
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let result = Rc::new(RefCell::new(None));
+                let answer = result.clone();
+                viewer.web.read(query, move |text| {
+                    answer.replace(text);
+                });
+                settle();
+                let web = result.take();
+                let window = editor::is_dark(&viewer.window);
+                if window == is_dark && web == Some(is_dark.to_string()) {
+                    return;
+                }
+                let is_late = std::time::Instant::now() > until;
+                assert!(!is_late, "{theme}: window {window}, web {web:?}");
+            }
+        };
+        let choose = |theme: &str| app.activate_action("theme", Some(&theme.to_variant()));
+
+        let path = folder.join("test.md");
+        std::fs::write(&path, "# Title\n\nSome text.\n").unwrap();
+        viewer.open(&path);
+        wait_for_pages(&viewer, |count| count == 1);
+        // It is dark unless the user chooses something else.
+        set_up();
+        expect("dark", true);
+        assert!(!file.exists());
+        screenshot(&viewer.window, "theme-dark");
+        choose("light");
+        expect("light", false);
+        screenshot(&viewer.window, "theme-light");
+        // The choice is still there the next time.
+        set_up();
+        expect("light", false);
+        choose("dark");
+        expect("dark", true);
+        choose("nonsense");
+        expect("dark", true);
+        choose("desktop");
+        expect("desktop", false);
+        // A dark desktop can be overruled too.
+        let settings = gtk::Settings::default().unwrap();
+        settings.set_gtk_theme_name(Some("Adwaita-dark"));
+        expect("desktop", true);
+        choose("light");
+        expect("light", false);
+        // Paper stays white while editing, on a dark desk.
+        choose("dark");
+        viewer.set_mode(Mode::Formatted);
+        settle();
+        expect("dark", true);
+        screenshot(&viewer.window, "theme-dark-edit");
+        choose("light");
+        expect("light", false);
+        screenshot(&viewer.window, "theme-light-edit");
+        // Something unknown in the file counts as no choice.
+        std::fs::write(&file, "[Appearance]\ntheme=pink\n").unwrap();
+        set_up();
+        expect("dark", true);
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

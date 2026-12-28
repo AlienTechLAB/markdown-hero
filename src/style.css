@@ -45,7 +45,11 @@ body:has(> .source) { max-width: none; padding: 1rem; }
 
 /* Editing the formatted text, on paper like in Page View. */
 html:has(> .sheet) { color-scheme: light; background: #cbc7c3; }
+@media screen and (prefers-color-scheme: dark) {
+  html:has(> .sheet) { color-scheme: dark; background: #2a2a2a; }
+}
 .sheet {
+  color-scheme: light;
   --fg: #1f2328; --muted: #59636e; --bg: #ffffff;
   --code: #f3f4f6; --line: #d1d9e0; --link: #0a5fc4;
   max-width: none; box-sizing: border-box; width: 210mm; min-height: 297mm;

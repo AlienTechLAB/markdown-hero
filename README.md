@@ -21,6 +21,7 @@ documents directly, without seeing any Markdown, or switch to the raw text.
 - Tables, task lists, footnotes, alerts and strikethrough, as on GitHub
 - Links between documents, with Back and Forward
 - Zoom from 50% to 500%, and printing
+- Dark and light themes, or the same as your desktop, in the View menu
 - Also opens JPEG, PNG and SVG pictures, and text files with syntax highlighting
 
 **Editing**
