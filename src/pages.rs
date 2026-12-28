@@ -17,6 +17,19 @@ const CSS: &str = "
 .page-sheets { background-color: shade(@theme_bg_color, 0.8); }
 .page-list row { padding: 8px; }
 .files:selected { background-color: alpha(@theme_fg_color, 0.15); color: @theme_fg_color; }
+.split > separator {
+  min-width: 9px;
+  border: 0 solid @borders; border-left-width: 1px; border-right-width: 1px;
+  background-color: @theme_bg_color;
+  background-image:
+    radial-gradient(circle at 50% 3px, alpha(@theme_fg_color, 0.6) 1.5px, transparent 2px),
+    radial-gradient(circle at 50% 10px, alpha(@theme_fg_color, 0.6) 1.5px, transparent 2px),
+    radial-gradient(circle at 50% 17px, alpha(@theme_fg_color, 0.6) 1.5px, transparent 2px);
+  background-size: 100% 20px;
+  background-position: center;
+  background-repeat: no-repeat;
+}
+.split > separator:hover { background-color: shade(@theme_bg_color, 1.2); }
 ";
 /// The space around sheets, in pixels.
 const GAP: f64 = 24.0;

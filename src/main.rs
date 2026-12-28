@@ -393,6 +393,9 @@ impl Viewer {
             sidebar.child_set_property(widget, "tab-expand", &true.to_value());
         }
         let paned = gtk::Paned::new(gtk::Orientation::Horizontal);
+        // Shows that the panel can be resized, see the style sheet in pages.rs.
+        paned.set_wide_handle(true);
+        paned.style_context().add_class("split");
         paned.pack1(&sidebar, false, false);
         let viewer = created.clone();
         let find_bar = FindBar::new(move |request| {
