@@ -123,9 +123,9 @@ pub fn pictures(html: &str) -> Vec<String> {
     let mut rest = html;
     while let Some(start) = rest.find('<') {
         rest = &rest[start..];
-        let is_picture = rest
-            .get(..5)
-            .is_some_and(|tag| tag[..4].eq_ignore_ascii_case("<img") && !tag.ends_with('>'));
+        let is_picture = rest.get(..5).is_some_and(|tag| {
+            tag.as_bytes()[..4].eq_ignore_ascii_case(b"<img") && !tag.ends_with('>')
+        });
         let length = if is_picture || rest.starts_with("<!--") {
             tag_length(rest)
         } else {
@@ -195,6 +195,12 @@ mod tests {
         let html = "<p>1 < 2 <img src=\"a.png\" alt=\"x > y\" /><IMG alt='' src='b&amp;c.svg'>\
                     <!-- <img src=\"no.png\"> --><image src=\"no.png\"> &lt;img src=\"no.png\"&gt; <i";
         assert_eq!(pictures(html), ["a.png", "b&c.svg"]);
+    }
+
+    #[test]
+    fn pictures_are_found_next_to_letters_of_several_bytes() {
+        let html = "<p>Środowisko</p><p>Łódź <img src=\"a.png\"></p>";
+        assert_eq!(pictures(html), ["a.png"]);
     }
 
     #[test]
