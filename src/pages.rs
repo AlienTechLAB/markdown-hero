@@ -67,9 +67,7 @@ pub struct Pages {
     list_scroller: gtk::ScrolledWindow,
     sheets: gtk::Box,
     scroller: gtk::ScrolledWindow,
-    /// The sheets with the page number below them.
-    panel: gtk::Box,
-    /// The current page and how many there are.
+    /// The current page and how many there are, for the status bar.
     number: gtk::Label,
     pages: RefCell<Vec<Rc<Page>>>,
     links: RefCell<Rc<Links>>,
@@ -124,13 +122,8 @@ impl Pages {
         scroller.set_can_focus(true);
 
         let number = gtk::Label::new(None);
-        number.set_margin_top(4);
-        number.set_margin_bottom(4);
-        // Hidden while there are no pages.
+        // Hidden while no pages are shown.
         number.set_no_show_all(true);
-        let panel = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        panel.pack_start(&scroller, true, true, 0);
-        panel.pack_start(&number, false, false, 0);
 
         let pages = Rc::new_cyclic(|this| Self {
             this: this.clone(),
@@ -138,7 +131,6 @@ impl Pages {
             list_scroller,
             sheets,
             scroller,
-            panel,
             number,
             pages: RefCell::default(),
             links: RefCell::default(),
@@ -165,6 +157,18 @@ impl Pages {
             {
                 // Sizes must not change while they are being allocated.
                 glib::idle_add_local_once(move || pages.resize_thumbnails());
+            }
+        });
+        let weak = Rc::downgrade(&pages);
+        pages.scroller.connect_map(move |_| {
+            if let Some(pages) = weak.upgrade() {
+                pages.update_number();
+            }
+        });
+        let weak = Rc::downgrade(&pages);
+        pages.scroller.connect_unmap(move |_| {
+            if let Some(pages) = weak.upgrade() {
+                pages.number.hide();
             }
         });
         let weak = Rc::downgrade(&pages);
@@ -201,9 +205,13 @@ impl Pages {
         pages
     }
 
-    /// The sheets and the page number.
     pub fn sheets(&self) -> &gtk::Widget {
-        self.panel.upcast_ref()
+        self.scroller.upcast_ref()
+    }
+
+    /// Says which page is the current one while the sheets are shown.
+    pub fn number_label(&self) -> &gtk::Label {
+        &self.number
     }
 
     pub fn thumbnails(&self) -> &gtk::Widget {
@@ -471,7 +479,7 @@ impl Pages {
         (self.list.children().len(), selected, y)
     }
 
-    /// The text below the sheets, if it is on the screen.
+    /// The page number, if it is on the screen.
     #[cfg(test)]
     pub fn number(&self) -> Option<String> {
         let number = &self.number;
@@ -570,12 +578,13 @@ impl Pages {
         self.update_number();
     }
 
-    /// Shows which page is selected, below the sheets.
+    /// Shows which page is selected.
     fn update_number(&self) {
         let count = self.pages.borrow().len();
         let current = self.list.selected_row().map_or(1, |row| row.index() + 1);
         self.number.set_text(&format!("Page {current} of {count}"));
-        self.number.set_visible(count > 0);
+        self.number
+            .set_visible(count > 0 && self.scroller.is_mapped());
     }
 
     /// Makes the links and the text on a sheet react to the pointer.

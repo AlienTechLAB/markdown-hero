@@ -16,6 +16,7 @@ mod render;
 mod search_panel;
 mod selection;
 mod source;
+mod status_bar;
 mod theme;
 mod webkit;
 
@@ -34,6 +35,7 @@ use pages::Pages;
 use pictures::Pictures;
 use search_panel::SearchPanel;
 use source::LineEnding;
+use status_bar::StatusBar;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -200,6 +202,7 @@ struct Viewer {
     is_check_due: Cell<bool>,
     change_bar: ChangeBar,
     pictures: Pictures,
+    status_bar: StatusBar,
     /// Contents by another program that the user does not want to load.
     ignored: RefCell<Option<Vec<u8>>>,
     line_ending: Cell<LineEnding>,
@@ -335,13 +338,27 @@ impl Viewer {
         stack.add(pages.sheets());
         stack.add(editor.widget());
 
-        let viewer = created.clone();
-        let files = Files::new(move |path| {
-            let viewer = viewer.borrow().upgrade();
-            if let Some(viewer) = viewer {
-                viewer.open_picked(path);
-            }
-        });
+        let (opener, revealer, hoverer) = (created.clone(), created.clone(), created.clone());
+        let files = Files::new(
+            move |path| {
+                let viewer = opener.borrow().upgrade();
+                if let Some(viewer) = viewer {
+                    viewer.open_picked(path);
+                }
+            },
+            move |path| {
+                let viewer = revealer.borrow().upgrade();
+                if let Some(viewer) = viewer {
+                    viewer.reveal(path);
+                }
+            },
+            move |path| {
+                let viewer = hoverer.borrow().upgrade();
+                if let Some(viewer) = viewer {
+                    viewer.status_bar.set_path(path);
+                }
+            },
+        );
         let (viewer, other) = (created.clone(), created.clone());
         let search_panel = SearchPanel::new(
             move |path, hit| {
@@ -417,6 +434,8 @@ impl Viewer {
         let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
         content.add(&gtk::MenuBar::from_model(&menu()));
         content.pack_start(&paned, true, true, 0);
+        let status_bar = StatusBar::new(pages.number_label());
+        content.add(status_bar.widget());
         window.add(&content);
 
         let viewer = Rc::new_cyclic(|this| Self {
@@ -472,6 +491,7 @@ impl Viewer {
             is_check_due: Cell::default(),
             change_bar,
             pictures,
+            status_bar,
             ignored: RefCell::default(),
             line_ending: Cell::default(),
             links: RefCell::default(),
@@ -1328,6 +1348,46 @@ impl Viewer {
             None => self.files.unselect(),
         }
         self.files.focus();
+    }
+
+    /// Shows a file or folder in the folder that it is in, in the file manager.
+    fn reveal(&self, path: &Path) {
+        let uri = gio::File::for_path(path).uri();
+        let folder = gio::File::for_path(path.parent().unwrap_or(path)).uri();
+        // Lets the file manager come to the front.
+        let time = gtk::current_event_time();
+        let token = gio::AppInfo::default_for_type("inode/directory", false)
+            .zip(gtk::gdk::Display::default())
+            .and_then(|(app, display)| {
+                let context = display.app_launch_context()?;
+                context.set_timestamp(time);
+                context.startup_notify_id(&app, &[])
+            });
+        let this = self.this.clone();
+        glib::MainContext::default().spawn_local(async move {
+            let arguments = (vec![uri.as_str()], token.as_deref().unwrap_or_default());
+            let show = async {
+                let bus = gio::bus_get_future(gio::BusType::Session).await?;
+                bus.call_future(
+                    Some("org.freedesktop.FileManager1"),
+                    "/org/freedesktop/FileManager1",
+                    "org.freedesktop.FileManager1",
+                    "ShowItems",
+                    Some(&arguments.to_variant()),
+                    None,
+                    gio::DBusCallFlags::NONE,
+                    -1,
+                )
+                .await
+            };
+            // Not every file manager can select a file, but all open folders.
+            if show.await.is_err()
+                && let Some(viewer) = this.upgrade()
+                && let Err(error) = gtk::show_uri_on_window(Some(&viewer.window), &folder, time)
+            {
+                viewer.show_error(&format!("Could not open {folder}: {error}"));
+            }
+        });
     }
 
     fn set_sidebar(&self, shown: bool) {
@@ -2499,6 +2559,10 @@ mod tests {
         let append = |text: &str| buffer().insert(&mut buffer().end_iter(), text);
         assert!(!viewer.edit.is_enabled() && !viewer.reload.is_enabled());
 
+        // The status bar is always there, even without a document.
+        settle();
+        assert_eq!(viewer.status_bar.path().unwrap(), "");
+
         run("about");
         settle();
         let about = gtk::Window::list_toplevels()
@@ -2651,6 +2715,7 @@ mod tests {
         );
         settle();
         assert_eq!(viewer.pages.number(), None);
+        assert!(viewer.status_bar.path().is_some());
         // Picking a thumbnail goes back to the pages.
         viewer.pages.click(3);
         settle();
@@ -2744,6 +2809,17 @@ mod tests {
             "run",
         ];
         assert_eq!(viewer.files.rows(), names);
+        // The status bar has the path of what the pointer is on.
+        assert_eq!(viewer.status_bar.path().unwrap(), "");
+        for name in ["b.md", "data.bin", "Sub"] {
+            viewer.files.point_at(Some(&tree.join(name)));
+            let path = tree.join(name).display().to_string();
+            assert_eq!(viewer.status_bar.path().unwrap(), path);
+        }
+        settle();
+        screenshot(&viewer.window, "status-bar");
+        viewer.files.point_at(None);
+        assert_eq!(viewer.status_bar.path().unwrap(), "");
         let opened = || viewer.path.borrow().clone().unwrap();
         viewer.files.click(&tree.join("b.md"));
         settle();

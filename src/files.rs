@@ -4,8 +4,8 @@
 use crate::editor::is_dark;
 use gtk::glib::translate::*;
 use gtk::prelude::*;
-use gtk::{gio, glib, pango};
-use std::cell::RefCell;
+use gtk::{gdk, gio, glib, pango};
+use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -123,6 +123,9 @@ struct Folder {
     changed: bool,
 }
 
+/// Takes the file or folder that the pointer is on, if any.
+type Hover = dyn Fn(Option<&Path>);
+
 pub struct Files {
     panel: gtk::Box,
     /// The name of the folder, above its files.
@@ -133,11 +136,26 @@ pub struct Files {
     folders: RefCell<HashMap<PathBuf, Folder>>,
     /// Files with unsaved changes.
     changed: Rc<RefCell<HashSet<PathBuf>>>,
+    menu: gtk::Menu,
+    /// What the menu was opened for.
+    menu_path: RefCell<Option<PathBuf>>,
+    /// Where the pointer is in the view.
+    pointer: Cell<Option<(i32, i32)>>,
+    /// The file or folder there.
+    hovered: RefCell<Option<PathBuf>>,
+    /// Called when that changes.
+    hover: Box<Hover>,
 }
 
 impl Files {
-    /// Calls `open` with each file the user picks.
-    pub fn new(open: impl Fn(&Path) + 'static) -> Rc<Self> {
+    /// Calls `open` with each file the user picks, `reveal` with each file or
+    /// folder to show in the file manager, and `hover` with the one that the
+    /// pointer is on whenever that changes.
+    pub fn new(
+        open: impl Fn(&Path) + 'static,
+        reveal: impl Fn(&Path) + 'static,
+        hover: impl Fn(Option<&Path>) + 'static,
+    ) -> Rc<Self> {
         let store = gtk::TreeStore::new(&[
             glib::Type::STRING,
             glib::Type::STRING,
@@ -221,6 +239,12 @@ impl Files {
         panel.add(&title);
         panel.pack_start(&scroller, true, true, 0);
 
+        let item = gtk::MenuItem::with_label("Open Containing Folder");
+        let menu = gtk::Menu::new();
+        menu.append(&item);
+        menu.show_all();
+        menu.set_property("attach-widget", &view);
+
         let files = Rc::new(Self {
             panel,
             title,
@@ -229,7 +253,20 @@ impl Files {
             root: RefCell::default(),
             folders: RefCell::default(),
             changed,
+            menu,
+            menu_path: RefCell::default(),
+            pointer: Cell::default(),
+            hovered: RefCell::default(),
+            hover: Box::new(hover),
         });
+        let weak = Rc::downgrade(&files);
+        item.connect_activate(move |_| {
+            let path = weak.upgrade().and_then(|files| files.menu_path.take());
+            if let Some(path) = path {
+                reveal(&path);
+            }
+        });
+        files.connect_pointer();
         let weak = Rc::downgrade(&files);
         files.view.connect_test_expand_row(move |_, iter, _| {
             if let Some(files) = weak.upgrade()
@@ -251,6 +288,104 @@ impl Files {
             }
         });
         files
+    }
+
+    /// Follows the pointer, and opens the menu.
+    fn connect_pointer(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        self.view.connect_motion_notify_event(move |view, event| {
+            if let Some(files) = weak.upgrade()
+                && event.window() == view.bin_window()
+            {
+                let (x, y) = event.position();
+                let place = view.convert_bin_window_to_widget_coords(x as i32, y as i32);
+                files.pointer.set(Some(place));
+                files.update_hovered();
+            }
+            glib::Propagation::Proceed
+        });
+        let weak = Rc::downgrade(self);
+        self.view.connect_leave_notify_event(move |_, event| {
+            // Opening the menu counts as leaving, but its path stays of interest.
+            if let Some(files) = weak.upgrade()
+                && event.mode() == gdk::CrossingMode::Normal
+            {
+                files.pointer.set(None);
+                files.update_hovered();
+            }
+            glib::Propagation::Proceed
+        });
+        // Afterwards, the pointer may be anywhere. It is found when it moves.
+        let weak = Rc::downgrade(self);
+        self.menu.connect_deactivate(move |_| {
+            if let Some(files) = weak.upgrade() {
+                files.pointer.set(None);
+                files.update_hovered();
+            }
+        });
+        // Scrolling moves the rows, but not the pointer.
+        if let Some(adjustment) = self.view.vadjustment() {
+            let weak = Rc::downgrade(self);
+            adjustment.connect_value_changed(move |_| {
+                if let Some(files) = weak.upgrade() {
+                    files.update_hovered();
+                }
+            });
+        }
+
+        let weak = Rc::downgrade(self);
+        self.view.connect_button_press_event(move |view, event| {
+            if let Some(files) = weak.upgrade()
+                && event.triggers_context_menu()
+                && event.window() == view.bin_window()
+            {
+                let (x, y) = event.position();
+                let row = view.path_at_pos(x as i32, y as i32);
+                let entry = row
+                    .and_then(|(path, ..)| path)
+                    .and_then(|path| entry_at(files.store.upcast_ref(), &path));
+                if let Some(entry) = entry {
+                    files.menu_path.replace(Some(entry.path));
+                    files.menu.popup_at_pointer(Some(event));
+                }
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        // The keyboard has a key for the menu, too.
+        let weak = Rc::downgrade(self);
+        self.view.connect_popup_menu(move |view| {
+            let Some(files) = weak.upgrade() else {
+                return false;
+            };
+            let (Some(path), _) = view.cursor() else {
+                return false;
+            };
+            let (Some(entry), Some(window)) =
+                (entry_at(files.store.upcast_ref(), &path), view.bin_window())
+            else {
+                return false;
+            };
+            files.menu_path.replace(Some(entry.path));
+            let area = view.cell_area(Some(&path), view.column(0).as_ref());
+            let (below, above) = (gdk::Gravity::SouthWest, gdk::Gravity::NorthWest);
+            files.menu.popup_at_rect(&window, &area, below, above, None);
+            true
+        });
+    }
+
+    /// Finds out what the pointer is on, as either may have moved.
+    fn update_hovered(&self) {
+        let entry = self.pointer.get().and_then(|(x, y)| {
+            let (x, y) = self.view.convert_widget_to_bin_window_coords(x, y);
+            let (path, ..) = self.view.path_at_pos(x, y)?;
+            entry_at(self.store.upcast_ref(), &path?)
+        });
+        let path = entry.map(|entry| entry.path);
+        if *self.hovered.borrow() != path {
+            (self.hover)(path.as_deref());
+            self.hovered.replace(path);
+        }
     }
 
     pub fn widget(&self) -> &gtk::Widget {
@@ -516,6 +651,59 @@ impl Files {
         self.view.row_activated(&path, &column);
     }
 
+    /// Sends the pointer to the row of a file, or out of the view.
+    #[cfg(test)]
+    pub fn point_at(self: &Rc<Self>, file: Option<&Path>) {
+        let Some(file) = file else {
+            self.send(gdk::EventType::LeaveNotify, (0, 0));
+            return;
+        };
+        let place = self.place(file);
+        self.send(gdk::EventType::MotionNotify, place);
+    }
+
+    /// The middle of a file's row.
+    #[cfg(test)]
+    fn place(self: &Rc<Self>, file: &Path) -> (i32, i32) {
+        let path = self.store.path(&self.find(file).unwrap()).unwrap();
+        let area = self
+            .view
+            .cell_area(Some(&path), self.view.column(0).as_ref());
+        (area.x() + area.width() / 2, area.y() + area.height() / 2)
+    }
+
+    /// Sends a pointer event, where a button is the secondary one.
+    #[cfg(test)]
+    fn send(&self, kind: gdk::EventType, (x, y): (i32, i32)) {
+        let window = self.view.bin_window().unwrap();
+        let (x, y) = (f64::from(x), f64::from(y));
+        let mut event = gdk::Event::new(kind);
+        // SAFETY: the types of event belong to these structures, and the event
+        // takes over the reference to the window.
+        unsafe {
+            let raw: *mut gdk::ffi::GdkEvent = event.to_glib_none_mut().0;
+            match kind {
+                gdk::EventType::MotionNotify => {
+                    let raw: *mut gdk::ffi::GdkEventMotion = raw.cast();
+                    (*raw).window = window.to_glib_full();
+                    ((*raw).x, (*raw).y) = (x, y);
+                }
+                gdk::EventType::LeaveNotify => {
+                    let raw: *mut gdk::ffi::GdkEventCrossing = raw.cast();
+                    (*raw).window = window.to_glib_full();
+                    (*raw).mode = gdk::ffi::GDK_CROSSING_NORMAL;
+                }
+                _ => {
+                    let raw: *mut gdk::ffi::GdkEventButton = raw.cast();
+                    (*raw).window = window.to_glib_full();
+                    ((*raw).x, (*raw).y) = (x, y);
+                    (*raw).button = gdk::BUTTON_SECONDARY;
+                }
+            }
+        }
+        self.view.event(&event);
+    }
+
     pub fn root(&self) -> Option<PathBuf> {
         self.root.borrow().clone()
     }
@@ -535,4 +723,72 @@ fn entry(model: &gtk::TreeModel, iter: &gtk::TreeIter) -> Option<Entry> {
 
 fn entry_at(model: &gtk::TreeModel, path: &gtk::TreePath) -> Option<Entry> {
     entry(model, &model.iter(path)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settle() {
+        let until = std::time::Instant::now() + Duration::from_millis(500);
+        while std::time::Instant::now() < until {
+            while gtk::events_pending() {
+                gtk::main_iteration();
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a display"]
+    fn menu_reveals_what_was_clicked() {
+        gtk::init().unwrap();
+        let root = std::env::temp_dir().join(format!("markdown-hero-menu-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("empty")).unwrap();
+        std::fs::write(root.join("a.md"), "# A").unwrap();
+        std::fs::write(root.join("data.bin"), b"a\0b").unwrap();
+        let (opened, revealed) = (Rc::new(Cell::new(0)), Rc::new(RefCell::new(Vec::new())));
+        let (count, paths) = (opened.clone(), revealed.clone());
+        let files = Files::new(
+            move |_| count.set(count.get() + 1),
+            move |path| paths.borrow_mut().push(path.to_owned()),
+            |_| {},
+        );
+        let window = gtk::Window::new(gtk::WindowType::Toplevel);
+        window.set_default_size(300, 300);
+        window.add(files.widget());
+        window.show_all();
+        files.set_root(&root);
+        settle();
+
+        let item = files.menu.children()[0]
+            .clone()
+            .downcast::<gtk::MenuItem>()
+            .unwrap();
+        assert_eq!(item.label().unwrap(), "Open Containing Folder");
+        // Also for files that cannot be opened here, and for folders.
+        let all = ["a.md", "data.bin", "empty"].map(|name| root.join(name));
+        for path in &all {
+            files.point_at(Some(path));
+            files.send(gdk::EventType::ButtonPress, files.place(path));
+            assert_eq!(files.menu_path.borrow().as_ref(), Some(path));
+            files.menu.popdown();
+            item.activate();
+        }
+        assert_eq!(*revealed.borrow(), all);
+        // There is nothing to show for a remark, or below the rows.
+        files.click(&root.join("empty"));
+        settle();
+        let (x, y) = files.place(&root.join("empty"));
+        let height = files.place(&root.join("a.md")).1 - y;
+        files.send(gdk::EventType::ButtonPress, (x, y + height / 2));
+        files.send(gdk::EventType::ButtonPress, (x, 280));
+        assert_eq!(*files.menu_path.borrow(), None);
+        // The keyboard opens the menu for the row with the cursor.
+        files.show(&root.join("a.md"));
+        assert!(files.view.emit_popup_menu());
+        assert_eq!(*files.menu_path.borrow(), Some(root.join("a.md")));
+        assert_eq!(opened.get(), 0);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }
