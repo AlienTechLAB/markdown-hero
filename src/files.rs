@@ -239,9 +239,14 @@ impl Files {
         panel.add(&title);
         panel.pack_start(&scroller, true, true, 0);
 
-        let item = gtk::MenuItem::with_label("Open Containing Folder");
+        let open_folder = gtk::MenuItem::with_label("Open Containing Folder");
+        let copy_path = gtk::MenuItem::with_label("Copy Path");
+        let copy_relative = gtk::MenuItem::with_label("Copy Relative Path");
         let menu = gtk::Menu::new();
-        menu.append(&item);
+        menu.append(&open_folder);
+        menu.append(&gtk::SeparatorMenuItem::new());
+        menu.append(&copy_path);
+        menu.append(&copy_relative);
         menu.show_all();
         menu.set_property("attach-widget", &view);
 
@@ -260,10 +265,25 @@ impl Files {
             hover: Box::new(hover),
         });
         let weak = Rc::downgrade(&files);
-        item.connect_activate(move |_| {
+        open_folder.connect_activate(move |_| {
             let path = weak.upgrade().and_then(|files| files.menu_path.take());
             if let Some(path) = path {
                 reveal(&path);
+            }
+        });
+        let weak = Rc::downgrade(&files);
+        copy_path.connect_activate(move |_| {
+            let path = weak.upgrade().and_then(|files| files.menu_path.take());
+            if let Some(path) = path {
+                copy(&path);
+            }
+        });
+        let weak = Rc::downgrade(&files);
+        copy_relative.connect_activate(move |_| {
+            if let Some(files) = weak.upgrade()
+                && let Some(path) = files.menu_path.take()
+            {
+                copy(files.relative(&path));
             }
         });
         files.connect_pointer();
@@ -372,6 +392,14 @@ impl Files {
             files.menu.popup_at_rect(&window, &area, below, above, None);
             true
         });
+    }
+
+    /// The path from the folder that is shown.
+    fn relative<'a>(&self, path: &'a Path) -> &'a Path {
+        let root = self.root.borrow();
+        root.as_ref()
+            .and_then(|root| path.strip_prefix(root).ok())
+            .unwrap_or(path)
     }
 
     /// Finds out what the pointer is on, as either may have moved.
@@ -715,6 +743,10 @@ impl Files {
     }
 }
 
+fn copy(path: &Path) {
+    gtk::Clipboard::get(&gdk::SELECTION_CLIPBOARD).set_text(&path.to_string_lossy());
+}
+
 fn entry(model: &gtk::TreeModel, iter: &gtk::TreeIter) -> Option<Entry> {
     let object: glib::BoxedAnyObject = model.value(iter, ENTRY as i32).get().ok()?;
     let entry = object.borrow::<Option<Entry>>();
@@ -741,10 +773,12 @@ mod tests {
 
     #[test]
     #[ignore = "needs a display"]
-    fn menu_reveals_what_was_clicked() {
+    fn menu_acts_on_what_was_clicked() {
         gtk::init().unwrap();
         let root = std::env::temp_dir().join(format!("markdown-hero-menu-{}", std::process::id()));
         std::fs::create_dir_all(root.join("empty")).unwrap();
+        std::fs::create_dir_all(root.join("sub żółw")).unwrap();
+        std::fs::write(root.join("sub żółw/b c.md"), "# B").unwrap();
         std::fs::write(root.join("a.md"), "# A").unwrap();
         std::fs::write(root.join("data.bin"), b"a\0b").unwrap();
         let (opened, revealed) = (Rc::new(Cell::new(0)), Rc::new(RefCell::new(Vec::new())));
@@ -761,11 +795,18 @@ mod tests {
         files.set_root(&root);
         settle();
 
-        let item = files.menu.children()[0]
-            .clone()
-            .downcast::<gtk::MenuItem>()
-            .unwrap();
-        assert_eq!(item.label().unwrap(), "Open Containing Folder");
+        let items: Vec<_> = files
+            .menu
+            .children()
+            .into_iter()
+            .filter(|item| !item.is::<gtk::SeparatorMenuItem>())
+            .map(|item| item.downcast::<gtk::MenuItem>().unwrap())
+            .collect();
+        let labels: Vec<_> = items.iter().map(|i| i.label().unwrap()).collect();
+        assert_eq!(
+            labels,
+            ["Open Containing Folder", "Copy Path", "Copy Relative Path"]
+        );
         // Also for files that cannot be opened here, and for folders.
         let all = ["a.md", "data.bin", "empty"].map(|name| root.join(name));
         for path in &all {
@@ -773,14 +814,29 @@ mod tests {
             files.send(gdk::EventType::ButtonPress, files.place(path));
             assert_eq!(files.menu_path.borrow().as_ref(), Some(path));
             files.menu.popdown();
-            item.activate();
+            items[0].activate();
         }
         assert_eq!(*revealed.borrow(), all);
+        // Paths can be copied, in full or from the folder that is shown.
+        let clipboard = gtk::Clipboard::get(&gdk::SELECTION_CLIPBOARD);
+        for name in ["a.md", "data.bin", "empty", "sub żółw/b c.md"] {
+            let path = root.join(name);
+            // Expanding a folder moves the rows a moment later.
+            files.find(&path);
+            settle();
+            for (item, expected) in [(1, path.to_str().unwrap()), (2, name)] {
+                files.send(gdk::EventType::ButtonPress, files.place(&path));
+                files.menu.popdown();
+                items[item].activate();
+                assert_eq!(clipboard.wait_for_text().unwrap(), expected);
+            }
+        }
+        assert_eq!(revealed.borrow().len(), all.len());
         // There is nothing to show for a remark, or below the rows.
         files.click(&root.join("empty"));
         settle();
         let (x, y) = files.place(&root.join("empty"));
-        let height = files.place(&root.join("a.md")).1 - y;
+        let height = files.place(&root.join("sub żółw")).1 - y;
         files.send(gdk::EventType::ButtonPress, (x, y + height / 2));
         files.send(gdk::EventType::ButtonPress, (x, 280));
         assert_eq!(*files.menu_path.borrow(), None);
