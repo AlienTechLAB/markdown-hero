@@ -87,8 +87,8 @@ pub fn set_scheme(buffer: &gtk::TextBuffer, dark: bool) {
     }
 }
 
-/// Turns a text file into HTML with inline colours.
-pub fn html(text: &str, path: &Path, dark: bool) -> String {
+/// Turns a text file into HTML with inline colours, which suit white paper.
+pub fn html(text: &str, path: &Path) -> String {
     if text.len() > MAX_LENGTH {
         return escape(text);
     }
@@ -97,7 +97,7 @@ pub fn html(text: &str, path: &Path, dark: bool) -> String {
     // constructor returns an owned buffer.
     let buffer: gtk::TextBuffer = unsafe { from_glib_full(gtk_source_buffer_new(ptr::null_mut())) };
     set_language(&buffer, path, text);
-    set_scheme(&buffer, dark);
+    set_scheme(&buffer, false);
     buffer.set_text(text);
     let (mut start, end) = buffer.bounds();
     // SAFETY: both positions belong to the buffer.

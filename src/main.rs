@@ -338,7 +338,8 @@ impl Viewer {
         stack.add(pages.sheets());
         stack.add(editor.widget());
 
-        let (opener, revealer, hoverer) = (created.clone(), created.clone(), created.clone());
+        let (opener, revealer) = (created.clone(), created.clone());
+        let (renamer, hoverer) = (created.clone(), created.clone());
         let files = Files::new(
             move |path| {
                 let viewer = opener.borrow().upgrade();
@@ -350,6 +351,12 @@ impl Viewer {
                 let viewer = revealer.borrow().upgrade();
                 if let Some(viewer) = viewer {
                     viewer.reveal(path);
+                }
+            },
+            move |path, name| {
+                let viewer = renamer.borrow().upgrade();
+                if let Some(viewer) = viewer {
+                    viewer.rename(path, name);
                 }
             },
             move |path| {
@@ -555,6 +562,7 @@ impl Viewer {
             if event.keyval() == gtk::gdk::keys::constants::Escape
                 && let Some(viewer) = weak.upgrade()
                 && viewer.find_bar.is_open()
+                && !viewer.files.is_renaming()
             {
                 viewer.handle_find(Request::Close);
                 return glib::Propagation::Stop;
@@ -1390,6 +1398,79 @@ impl Viewer {
         });
     }
 
+    /// Gives a file or folder another name, or says why that is not possible.
+    fn rename(&self, old: &Path, new_name: &str) {
+        if name(old) == new_name {
+            return;
+        }
+        let new = match self.try_rename(old, new_name) {
+            Ok(new) => new,
+            Err(problem) => {
+                self.show_error(&format!("Could not rename {}: {problem}.", name(old)));
+                return;
+            }
+        };
+        // Everything that knows the old path has to follow.
+        self.history.rename(old, &new);
+        let unsaved = self.unsaved.take().into_iter();
+        let unsaved =
+            unsaved.map(|(path, file)| (files::renamed(&path, old, &new).unwrap_or(path), file));
+        self.unsaved.replace(unsaved.collect());
+        self.files.follow(old, &new);
+        let current = self.path.borrow().clone();
+        if let Some(before) = current
+            && let Some(path) = files::renamed(&before, old, &new)
+        {
+            self.path.replace(Some(path.clone()));
+            if before.extension() == path.extension() {
+                self.watch(&path);
+                self.show_folder(&path);
+                // Links and pictures are relative to the file.
+                self.stale.set(true);
+                self.set_mode(self.mode.get());
+            } else if self.load(&path) {
+                // It may be another kind of file now.
+                self.set_editing(false);
+            }
+        }
+        self.update_modified();
+        self.search_panel.start();
+        // The rows may be new, so select the open file again.
+        if let (Some(path), Some(root)) = (self.path.borrow().as_deref(), self.files.root())
+            && path.starts_with(root)
+        {
+            self.files.show(path);
+        }
+        self.files.focus();
+    }
+
+    fn try_rename(&self, old: &Path, new_name: &str) -> Result<PathBuf, String> {
+        if !self.sync() {
+            return Err("could not read the changes to the open file".into());
+        }
+        // It might become a kind of file that cannot show the changes.
+        if self.unsaved_files().iter().any(|path| path == old)
+            && Path::new(new_name).extension() != old.extension()
+        {
+            return Err("save its changes before you change the extension".into());
+        }
+        // Changes to a file that is gone would get lost under its name.
+        let new = old.with_file_name(new_name);
+        let is_taken = |path: &PathBuf| path.starts_with(&new) && !path.starts_with(old);
+        if new.file_name().is_some_and(|name| name == new_name)
+            && !new.exists()
+            && self.unsaved_files().iter().any(is_taken)
+        {
+            return Err(format!("there are unsaved changes to {new_name}"));
+        }
+        files::rename(old, new_name)
+    }
+
+    fn show_folder(&self, path: &Path) {
+        let folder = path.parent().unwrap_or(Path::new(""));
+        self.header.set_subtitle(Some(&folder.to_string_lossy()));
+    }
+
     fn set_sidebar(&self, shown: bool) {
         self.show_sidebar.set_state(&shown.to_variant());
         self.sidebar.set_visible(shown);
@@ -1744,8 +1825,7 @@ impl Viewer {
         self.watch(path);
         self.stale.set(true);
 
-        let folder = path.parent().unwrap_or(Path::new(""));
-        self.header.set_subtitle(Some(&folder.to_string_lossy()));
+        self.show_folder(path);
         self.update_modified();
         // Unsaved changes from before may be based on older contents.
         self.check_disk();
@@ -2048,10 +2128,7 @@ impl Viewer {
                 (html, links) = render::document(&text);
                 html
             } else {
-                render::source(
-                    &highlight::html(&text, path, false),
-                    &highlight::html(&text, path, true),
-                )
+                render::source(&highlight::html(&text, path))
             }
         };
         self.links.replace(Rc::new(links));
@@ -2891,15 +2968,13 @@ mod tests {
         assert!(viewer.is_paged() && viewer.edit.is_enabled());
         wait_for_pages(&viewer, |count| count == 1);
         assert!(!viewer.pages.is_blank(0));
-        for dark in [false, true] {
-            let html = highlight::html(script, &opened(), dark);
-            assert!(html.matches("color:#").count() >= 4, "{html}");
-            let mut plain = html;
-            while let (Some(start), Some(end)) = (plain.find('<'), plain.find('>')) {
-                plain.replace_range(start..=end, "");
-            }
-            assert_eq!(plain, render::escape(script));
+        let html = highlight::html(script, &opened());
+        assert!(html.matches("color:#").count() >= 4, "{html}");
+        let mut plain = html;
+        while let (Some(start), Some(end)) = (plain.find('<'), plain.find('>')) {
+            plain.replace_range(start..=end, "");
         }
+        assert_eq!(plain, render::escape(script));
         screenshot(&viewer.window, "script");
         run("source");
         append("# end\n");
@@ -4130,6 +4205,104 @@ mod tests {
 
     #[test]
     #[ignore = "needs a display"]
+    fn renames_files_and_folders() {
+        let (viewer, folder) = start("renames");
+        let run = |name: &str| viewer.window.lookup_action(name).unwrap().activate(None);
+        let read = |name: &str| std::fs::read_to_string(folder.join(name)).unwrap();
+        let opened = || viewer.path.borrow().clone().unwrap();
+        std::fs::create_dir_all(folder.join("sub/deep")).unwrap();
+        for name in ["a.md", "b.md", "sub/deep/c.md"] {
+            std::fs::write(folder.join(name), format!("# {name}\n")).unwrap();
+        }
+        std::fs::write(folder.join("data.bin"), b"a\0b").unwrap();
+        let rename = |old: &str, new: &str| {
+            viewer.files.type_name(&folder.join(old), new);
+            settle();
+        };
+        viewer.open_any(&folder);
+        viewer.open(&folder.join("sub/deep/c.md"));
+        settle();
+        run("source");
+        viewer.editor.change("changed c\n");
+        viewer.open(&folder.join("a.md"));
+        settle();
+        run("source");
+        viewer.editor.change("changed a\n");
+
+        // Unsaved changes follow the open file, and are saved there.
+        rename("a.md", "ż ó.md");
+        assert_eq!(opened(), folder.join("ż ó.md"));
+        assert_eq!(viewer.files.selected(), Some(opened()));
+        assert_eq!(viewer.window.title().unwrap(), "● ż ó.md");
+        assert_eq!(viewer.editor.text(), "changed a\n");
+        assert!(viewer.is_editing() && !viewer.change_bar.is_visible());
+        assert_eq!(read("ż ó.md"), "# a.md\n");
+        // They also follow a folder, which stays expanded.
+        rename("sub", "dir");
+        assert_eq!(
+            viewer.files.rows(),
+            ["dir", "  deep", "    c.md", "b.md", "[data.bin]", "ż ó.md"]
+        );
+        let changed = [folder.join("dir/deep/c.md"), opened()];
+        assert_eq!(viewer.files.changed(), changed);
+        rename("data.bin", "data2.bin");
+        assert_eq!(std::fs::read(folder.join("data2.bin")).unwrap(), b"a\0b");
+        assert_eq!(opened(), folder.join("ż ó.md"));
+
+        // Names that are not possible change nothing, and it says why.
+        let rows = viewer.files.rows();
+        let long = "x".repeat(300);
+        for (old, new) in [
+            ("b.md", ""),
+            ("b.md", "  "),
+            ("b.md", "."),
+            ("b.md", ".."),
+            ("b.md", "dir/b.md"),
+            ("b.md", "ż ó.md"),
+            ("b.md", "dir"),
+            ("b.md", &long),
+            ("dir", "b.md"),
+            // It has unsaved changes.
+            ("ż ó.md", "a.png"),
+        ] {
+            let told = answer(gtk::ResponseType::Close);
+            rename(old, new);
+            assert!(told.get(), "{old} to {new}");
+            assert_eq!(viewer.files.rows(), rows, "{old} to {new}");
+        }
+        assert_eq!(read("b.md"), "# b.md\n");
+        assert_eq!(read("ż ó.md"), "# a.md\n");
+        // Neither do unsaved changes to a file that is gone get lost.
+        std::fs::remove_file(folder.join("dir/deep/c.md")).unwrap();
+        std::fs::write(folder.join("dir/deep/d.md"), "# d\n").unwrap();
+        settle();
+        settle();
+        let told = answer(gtk::ResponseType::Close);
+        rename("dir/deep/d.md", "c.md");
+        assert!(told.get());
+        assert_eq!(viewer.files.changed(), changed);
+        // The same name is not a problem.
+        rename("b.md", "b.md");
+        assert_eq!(read("b.md"), "# b.md\n");
+
+        run("save-all");
+        assert_eq!(read("ż ó.md"), "changed a\n");
+        assert_eq!(read("dir/deep/c.md"), "changed c\n");
+        assert!(!folder.join("a.md").exists() && !folder.join("sub").exists());
+        // Another extension makes it another kind of file.
+        rename("ż ó.md", "a.txt");
+        assert_eq!(opened(), folder.join("a.txt"));
+        assert_eq!(viewer.best_mode(), Mode::Source);
+        assert_eq!(viewer.window.title().unwrap(), "a.txt");
+        // Going back finds the renamed file.
+        run("back");
+        settle();
+        assert_eq!(opened(), folder.join("dir/deep/c.md"));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs a display"]
     fn notices_changes_by_other_programs() {
         let (viewer, folder) = start("changes");
         let run = |name: &str| viewer.window.lookup_action(name).unwrap().activate(None);
@@ -4270,6 +4443,39 @@ mod tests {
         expect("dark", true);
         assert!(!file.exists());
         screenshot(&viewer.window, "theme-dark");
+        // Documents stay white without pages, but the space around pictures
+        // does not.
+        viewer.set_paged(false);
+        let background = || {
+            settle();
+            let result = Rc::new(RefCell::new(None));
+            let answer = result.clone();
+            let query = "getComputedStyle(document.body).backgroundColor";
+            viewer.web.read(query, move |text| {
+                answer.replace(text);
+            });
+            settle();
+            result.take().unwrap()
+        };
+        assert_eq!(background(), "rgb(255, 255, 255)");
+        screenshot(&viewer.window, "theme-dark-unpaged");
+        for (name, contents, expected) in [
+            ("run.sh", "#!/bin/sh\necho done\n", "rgb(255, 255, 255)"),
+            (
+                "pic.svg",
+                "<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'/>",
+                "rgb(30, 30, 30)",
+            ),
+        ] {
+            let other = folder.join(name);
+            std::fs::write(&other, contents).unwrap();
+            viewer.open(&other);
+            assert_eq!(background(), expected, "{name}");
+            screenshot(&viewer.window, &format!("theme-dark-{name}"));
+        }
+        viewer.open(&path);
+        viewer.set_paged(true);
+        settle();
         choose("light");
         expect("light", false);
         screenshot(&viewer.window, "theme-light");

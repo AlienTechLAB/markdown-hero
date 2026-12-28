@@ -35,6 +35,7 @@ documents directly, without seeing any Markdown, or switch to the raw text.
 **Finding things**
 
 - A file tree of the folder you opened
+- Double-click a file or folder to rename it
 - Right-click a file or folder to open the folder it is in, or to copy its path
 - A status bar with the current page, and the path of the file under the pointer
 - Find and replace with match case, whole word and regular expressions

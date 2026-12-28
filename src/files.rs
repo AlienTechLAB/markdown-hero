@@ -69,6 +69,54 @@ fn extension(path: &Path) -> Option<String> {
     Some(path.extension()?.to_str()?.to_lowercase())
 }
 
+/// Gives a file or folder another name in the same folder, and returns its new
+/// path, or else what is wrong.
+pub fn rename(old: &Path, name: &str) -> Result<PathBuf, String> {
+    if name.trim().is_empty() {
+        return Err("the name is empty".into());
+    }
+    if name.contains('/') {
+        return Err("a name cannot contain a slash".into());
+    }
+    if name == "." || name == ".." {
+        return Err(format!("{name} has a special meaning"));
+    }
+    let new = old.with_file_name(name);
+    // Renaming would replace an existing file without asking.
+    if new.symlink_metadata().is_ok() && !is_same(old, &new) {
+        return Err(format!("{name} already exists"));
+    }
+    match std::fs::rename(old, &new) {
+        Ok(()) => Ok(new),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Whether two names that only differ in case are the same file, as on USB
+/// sticks. Such a name can be changed.
+fn is_same(old: &Path, new: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let lowercase = |path: &Path| path.to_string_lossy().to_lowercase();
+    let (Ok(a), Ok(b)) = (old.symlink_metadata(), new.symlink_metadata()) else {
+        return false;
+    };
+    // Files with several names in a folder are different files to the user.
+    let has_one_name = a.is_dir() || a.nlink() == 1;
+    has_one_name && (a.dev(), a.ino()) == (b.dev(), b.ino()) && lowercase(old) == lowercase(new)
+}
+
+/// The new path of something that was renamed itself, or that is in a folder
+/// that was.
+pub fn renamed(path: &Path, old: &Path, new: &Path) -> Option<PathBuf> {
+    let rest = path.strip_prefix(old).ok()?;
+    // Joining an empty path would add a slash.
+    Some(if rest.as_os_str().is_empty() {
+        new.to_owned()
+    } else {
+        new.join(rest)
+    })
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct Entry {
     path: PathBuf,
@@ -131,6 +179,8 @@ pub struct Files {
     /// The name of the folder, above its files.
     title: gtk::Label,
     view: gtk::TreeView,
+    column: gtk::TreeViewColumn,
+    name: gtk::CellRendererText,
     store: gtk::TreeStore,
     root: RefCell<Option<PathBuf>>,
     folders: RefCell<HashMap<PathBuf, Folder>>,
@@ -139,6 +189,12 @@ pub struct Files {
     menu: gtk::Menu,
     /// What the menu was opened for.
     menu_path: RefCell<Option<PathBuf>>,
+    /// The last two rows that were pressed, and whether they were expanded then.
+    pressed: RefCell<[Option<(PathBuf, bool)>; 2]>,
+    /// What was clicked twice, until its name can be edited.
+    rename_due: RefCell<Option<PathBuf>>,
+    /// What has its name edited.
+    renaming: Rc<RefCell<Option<PathBuf>>>,
     /// Where the pointer is in the view.
     pointer: Cell<Option<(i32, i32)>>,
     /// The file or folder there.
@@ -149,11 +205,13 @@ pub struct Files {
 
 impl Files {
     /// Calls `open` with each file the user picks, `reveal` with each file or
-    /// folder to show in the file manager, and `hover` with the one that the
-    /// pointer is on whenever that changes.
+    /// folder to show in the file manager, `rename` with each one that is given
+    /// another name, and `hover` with the one that the pointer is on whenever
+    /// that changes.
     pub fn new(
         open: impl Fn(&Path) + 'static,
         reveal: impl Fn(&Path) + 'static,
+        rename: impl Fn(&Path, &str) + 'static,
         hover: impl Fn(Option<&Path>) + 'static,
     ) -> Rc<Self> {
         let store = gtk::TreeStore::new(&[
@@ -178,15 +236,22 @@ impl Files {
         name.set_ellipsize(pango::EllipsizeMode::Middle);
         TreeViewColumnExt::pack_start(&column, &name, true);
         TreeViewColumnExt::add_attribute(&column, &name, "text", NAME as i32);
-        TreeViewColumnExt::add_attribute(&column, &name, "sensitive", ENABLED as i32);
         // Files with unsaved changes are red, and so are the folders they are in.
         let changed: Rc<RefCell<HashSet<PathBuf>>> = Rc::default();
         let (paths, tree) = (changed.clone(), view.downgrade());
+        let renaming: Rc<RefCell<Option<PathBuf>>> = Rc::default();
+        let edited = renaming.clone();
         let color = move |_: &gtk::TreeViewColumn,
                           name: &gtk::CellRenderer,
                           model: &gtk::TreeModel,
                           iter: &gtk::TreeIter| {
-            let is_changed = entry(model, iter)
+            let entry = entry(model, iter);
+            // Names of files that cannot be opened can still be edited.
+            let is_sensitive = entry.as_ref().is_some_and(|entry| {
+                entry.is_enabled || edited.borrow().as_ref() == Some(&entry.path)
+            });
+            name.set_property("sensitive", is_sensitive);
+            let is_changed = entry
                 .is_some_and(|entry| paths.borrow().iter().any(|p| p.starts_with(&entry.path)));
             // Unlike the property for the colour, this also works when selected.
             let attributes = pango::AttrList::new();
@@ -254,12 +319,17 @@ impl Files {
             panel,
             title,
             view,
+            column,
+            name,
             store,
             root: RefCell::default(),
             folders: RefCell::default(),
             changed,
             menu,
             menu_path: RefCell::default(),
+            pressed: RefCell::default(),
+            rename_due: RefCell::default(),
+            renaming,
             pointer: Cell::default(),
             hovered: RefCell::default(),
             hover: Box::new(hover),
@@ -287,6 +357,22 @@ impl Files {
             }
         });
         files.connect_pointer();
+        files.connect_double_click();
+        let weak = Rc::downgrade(&files);
+        files.name.connect_editing_canceled(move |_| {
+            if let Some(files) = weak.upgrade() {
+                files.renaming.take();
+            }
+        });
+        let (weak, rename) = (Rc::downgrade(&files), Rc::new(rename));
+        files.name.connect_edited(move |_, _, name| {
+            let path = weak.upgrade().and_then(|files| files.renaming.take());
+            if let Some(path) = path {
+                // The view is still busy with the end of editing.
+                let (rename, name) = (rename.clone(), name.to_owned());
+                glib::idle_add_local_once(move || rename(&path, &name));
+            }
+        });
         let weak = Rc::downgrade(&files);
         files.view.connect_test_expand_row(move |_, iter, _| {
             if let Some(files) = weak.upgrade()
@@ -296,7 +382,15 @@ impl Files {
             }
             glib::Propagation::Proceed
         });
+        let weak = Rc::downgrade(&files);
         files.view.connect_row_activated(move |view, path, _| {
+            // The second click is not for opening.
+            if weak
+                .upgrade()
+                .is_none_or(|files| files.rename_due.borrow().is_some())
+            {
+                return;
+            }
             match view.model().and_then(|model| entry_at(&model, path)) {
                 Some(entry) if entry.is_folder => {
                     if !view.collapse_row(path) {
@@ -392,6 +486,148 @@ impl Files {
             files.menu.popup_at_rect(&window, &area, below, above, None);
             true
         });
+    }
+
+    /// Edits a name when it is clicked twice.
+    fn connect_double_click(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        self.view.connect_button_press_event(move |view, event| {
+            let Some(files) = weak.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            if event.button() != gdk::BUTTON_PRIMARY || event.window() != view.bin_window() {
+                return glib::Propagation::Proceed;
+            }
+            let (x, y) = event.position();
+            let row = view
+                .path_at_pos(x as i32, y as i32)
+                .and_then(|(path, ..)| path);
+            // Not on the arrow before it, which expands folders.
+            let row =
+                row.filter(|row| x as i32 >= view.cell_area(Some(row), Some(&files.column)).x());
+            let pressed = row.and_then(|row| {
+                let entry = entry_at(files.store.upcast_ref(), &row)?;
+                Some((entry.path, view.row_expanded(&row)))
+            });
+            match event.event_type() {
+                gdk::EventType::ButtonPress => {
+                    let mut last = files.pressed.borrow_mut();
+                    last.rotate_left(1);
+                    last[1] = pressed;
+                }
+                gdk::EventType::DoubleButtonPress => {
+                    if let Some((path, _)) = pressed {
+                        files.rename_due.replace(Some(path));
+                    }
+                }
+                _ => {}
+            }
+            glib::Propagation::Proceed
+        });
+        let weak = Rc::downgrade(self);
+        self.view.connect_button_release_event(move |_, _| {
+            if let Some(files) = weak.upgrade()
+                && files.rename_due.borrow().is_some()
+            {
+                // The view has to handle the click first.
+                glib::idle_add_local_once(move || {
+                    if let Some(path) = files.rename_due.take() {
+                        files.restore_pressed(&path);
+                        files.start_renaming(&path);
+                    }
+                });
+            }
+            glib::Propagation::Proceed
+        });
+    }
+
+    /// Undoes what the first of two clicks did to a folder.
+    fn restore_pressed(self: &Rc<Self>, path: &Path) {
+        let [first, _] = self.pressed.take();
+        if let Some((_, was_expanded)) = first.filter(|(pressed, _)| pressed == path)
+            && let Some(row) = self.find(path).and_then(|iter| self.store.path(&iter))
+        {
+            if was_expanded {
+                self.view.expand_row(&row, false);
+            } else {
+                self.view.collapse_row(&row);
+            }
+        }
+    }
+
+    /// Lets the user edit a name in its row.
+    fn start_renaming(self: &Rc<Self>, path: &Path) {
+        let Some(iter) = self.find(path) else {
+            return;
+        };
+        let (Some(row), Some(entry)) = (self.store.path(&iter), self.entry(&iter)) else {
+            return;
+        };
+        self.renaming.replace(Some(entry.path.clone()));
+        // Otherwise, a single click would edit the name, too.
+        self.name.set_editable(true);
+        TreeViewExt::set_cursor_on_cell(
+            &self.view,
+            &row,
+            Some(&self.column),
+            Some(&self.name),
+            true,
+        );
+        self.name.set_editable(false);
+        // Most often, the extension stays.
+        if let Some(editor) = self.name_editor()
+            && !entry.is_folder
+            && let Some(stem) = entry.path.file_stem()
+        {
+            let length = stem.to_string_lossy().chars().count();
+            editor.select_region(0, length as i32);
+        }
+    }
+
+    /// The field in which a name is being edited.
+    fn name_editor(&self) -> Option<gtk::Entry> {
+        let area = CellLayoutExt::area(&self.column)?;
+        area.edit_widget()?.downcast().ok()
+    }
+
+    pub fn is_renaming(&self) -> bool {
+        self.name_editor().is_some()
+    }
+
+    /// Types another name for a file, and presses Enter.
+    #[cfg(test)]
+    pub fn type_name(self: &Rc<Self>, file: &Path, name: &str) {
+        self.start_renaming(file);
+        let editor = self.name_editor().unwrap();
+        editor.set_text(name);
+        editor.emit_activate();
+    }
+
+    /// Follows a file or folder that has another name now. Folders in it stay
+    /// expanded.
+    pub fn follow(self: &Rc<Self>, old: &Path, new: &Path) {
+        let folders = self.folders.borrow();
+        let mut expanded: Vec<_> = folders
+            .iter()
+            .filter(|(path, _)| path.starts_with(old))
+            .filter(|(_, folder)| {
+                let row = folder.row.as_ref().and_then(|row| row.path());
+                row.is_some_and(|row| self.view.row_expanded(&row))
+            })
+            .filter_map(|(path, _)| renamed(path, old, new))
+            .collect();
+        drop(folders);
+        // Outer folders come first.
+        expanded.sort();
+        if let Some(folder) = new.parent() {
+            self.update(folder);
+        }
+        for path in expanded {
+            if let Some(row) = self.find(&path).and_then(|iter| self.store.path(&iter)) {
+                self.view.expand_row(&row, false);
+            }
+        }
+        self.update_hovered();
     }
 
     /// The path from the folder that is shown.
@@ -683,11 +919,11 @@ impl Files {
     #[cfg(test)]
     pub fn point_at(self: &Rc<Self>, file: Option<&Path>) {
         let Some(file) = file else {
-            self.send(gdk::EventType::LeaveNotify, (0, 0));
+            self.send(gdk::EventType::LeaveNotify, 0, (0, 0));
             return;
         };
         let place = self.place(file);
-        self.send(gdk::EventType::MotionNotify, place);
+        self.send(gdk::EventType::MotionNotify, 0, place);
     }
 
     /// The middle of a file's row.
@@ -700,9 +936,9 @@ impl Files {
         (area.x() + area.width() / 2, area.y() + area.height() / 2)
     }
 
-    /// Sends a pointer event, where a button is the secondary one.
+    /// Sends a pointer event.
     #[cfg(test)]
-    fn send(&self, kind: gdk::EventType, (x, y): (i32, i32)) {
+    fn send(&self, kind: gdk::EventType, button: u32, (x, y): (i32, i32)) {
         let window = self.view.bin_window().unwrap();
         let (x, y) = (f64::from(x), f64::from(y));
         let mut event = gdk::Event::new(kind);
@@ -725,7 +961,7 @@ impl Files {
                     let raw: *mut gdk::ffi::GdkEventButton = raw.cast();
                     (*raw).window = window.to_glib_full();
                     ((*raw).x, (*raw).y) = (x, y);
-                    (*raw).button = gdk::BUTTON_SECONDARY;
+                    (*raw).button = button;
                 }
             }
         }
@@ -761,6 +997,40 @@ fn entry_at(model: &gtk::TreeModel, path: &gtk::TreePath) -> Option<Entry> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn renaming_never_replaces_files() {
+        let root =
+            std::env::temp_dir().join(format!("markdown-hero-rename-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("folder")).unwrap();
+        let (a, b) = (root.join("a.md"), root.join("b.md"));
+        std::fs::write(&a, "a").unwrap();
+        std::fs::write(&b, "b").unwrap();
+        std::os::unix::fs::symlink("nowhere", root.join("broken")).unwrap();
+        // This is another name for the same file, and they only differ in case.
+        std::fs::hard_link(&a, root.join("A.md")).unwrap();
+        for name in [
+            "", " ", ".", "..", "x/y", "b.md", "folder", "broken", "A.md",
+        ] {
+            assert!(rename(&a, name).is_err(), "{name:?}");
+        }
+        assert!(rename(&root.join("none"), "c.md").is_err());
+        assert_eq!(std::fs::read(&a).unwrap(), b"a");
+        assert_eq!(std::fs::read(&b).unwrap(), b"b");
+        assert_eq!(rename(&a, "ż c.md"), Ok(root.join("ż c.md")));
+        assert_eq!(std::fs::read(root.join("ż c.md")).unwrap(), b"a");
+        assert_eq!(rename(&root.join("folder"), "d"), Ok(root.join("d")));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn paths_follow_renamed_folders() {
+        let [old, new] = ["/x/old", "/x/new"].map(Path::new);
+        let follow = |path: &str| renamed(Path::new(path), old, new);
+        assert_eq!(follow("/x/old").unwrap().as_os_str(), "/x/new");
+        assert_eq!(follow("/x/old/a/b.md"), Some("/x/new/a/b.md".into()));
+        assert_eq!(follow("/x/older/b.md"), None);
+    }
+
     fn settle() {
         let until = std::time::Instant::now() + Duration::from_millis(500);
         while std::time::Instant::now() < until {
@@ -786,6 +1056,7 @@ mod tests {
         let files = Files::new(
             move |_| count.set(count.get() + 1),
             move |path| paths.borrow_mut().push(path.to_owned()),
+            |_, _| {},
             |_| {},
         );
         let window = gtk::Window::new(gtk::WindowType::Toplevel);
@@ -811,7 +1082,11 @@ mod tests {
         let all = ["a.md", "data.bin", "empty"].map(|name| root.join(name));
         for path in &all {
             files.point_at(Some(path));
-            files.send(gdk::EventType::ButtonPress, files.place(path));
+            files.send(
+                gdk::EventType::ButtonPress,
+                gdk::BUTTON_SECONDARY,
+                files.place(path),
+            );
             assert_eq!(files.menu_path.borrow().as_ref(), Some(path));
             files.menu.popdown();
             items[0].activate();
@@ -825,7 +1100,11 @@ mod tests {
             files.find(&path);
             settle();
             for (item, expected) in [(1, path.to_str().unwrap()), (2, name)] {
-                files.send(gdk::EventType::ButtonPress, files.place(&path));
+                files.send(
+                    gdk::EventType::ButtonPress,
+                    gdk::BUTTON_SECONDARY,
+                    files.place(&path),
+                );
                 files.menu.popdown();
                 items[item].activate();
                 assert_eq!(clipboard.wait_for_text().unwrap(), expected);
@@ -837,14 +1116,33 @@ mod tests {
         settle();
         let (x, y) = files.place(&root.join("empty"));
         let height = files.place(&root.join("sub żółw")).1 - y;
-        files.send(gdk::EventType::ButtonPress, (x, y + height / 2));
-        files.send(gdk::EventType::ButtonPress, (x, 280));
+        files.send(
+            gdk::EventType::ButtonPress,
+            gdk::BUTTON_SECONDARY,
+            (x, y + height / 2),
+        );
+        files.send(gdk::EventType::ButtonPress, gdk::BUTTON_SECONDARY, (x, 280));
         assert_eq!(*files.menu_path.borrow(), None);
         // The keyboard opens the menu for the row with the cursor.
         files.show(&root.join("a.md"));
         assert!(files.view.emit_popup_menu());
         assert_eq!(*files.menu_path.borrow(), Some(root.join("a.md")));
         assert_eq!(opened.get(), 0);
+        files.menu.popdown();
+        // Two clicks edit the name without its extension, but one does not.
+        let primary = gdk::BUTTON_PRIMARY;
+        let place = files.place(&root.join("a.md"));
+        files.send(gdk::EventType::ButtonPress, primary, place);
+        files.send(gdk::EventType::ButtonRelease, primary, place);
+        settle();
+        assert!(!files.is_renaming());
+        files.send(gdk::EventType::ButtonPress, primary, place);
+        files.send(gdk::EventType::DoubleButtonPress, primary, place);
+        files.send(gdk::EventType::ButtonRelease, primary, place);
+        settle();
+        let editor = files.name_editor().unwrap();
+        assert_eq!(editor.text(), "a.md");
+        assert_eq!(editor.selection_bounds(), Some((0, 1)));
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

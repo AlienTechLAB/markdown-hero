@@ -1,9 +1,10 @@
 //! Remembers where the user has been, to go back and forward.
 
+use crate::files::renamed;
 use crate::pages::Place;
 use crate::webkit::Position;
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// A place in a document, in both kinds of preview.
 #[derive(Clone)]
@@ -51,6 +52,17 @@ impl History {
     /// Forgets the next place, which cannot be shown.
     pub fn skip(&self, direction: Direction) {
         self.stack(direction).borrow_mut().pop();
+    }
+
+    /// Follows a file or folder that has another name now.
+    pub fn rename(&self, old: &Path, new: &Path) {
+        for stack in [&self.back, &self.forward] {
+            for entry in stack.borrow_mut().iter_mut() {
+                if let Some(path) = renamed(&entry.path, old, new) {
+                    entry.path = path;
+                }
+            }
+        }
     }
 
     /// Moves on to the next place, and remembers the current one.

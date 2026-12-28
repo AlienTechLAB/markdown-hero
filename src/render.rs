@@ -37,14 +37,11 @@ pub fn editable(html: &str, id: u32) -> String {
     page(html).replacen("<body>", &body, 1)
 }
 
-/// A page holding a text file, given as HTML in light and in dark colours.
-pub fn source(light: &str, dark: &str) -> String {
+/// A page holding a text file, given as HTML.
+pub fn source(html: &str) -> String {
     // HTML ignores the line break after <pre>, but would also ignore the first
     // one of the text if there were none.
-    page(&format!(
-        "<div class=\"source\"><pre class=\"light\">\n{light}</pre>\
-         <pre class=\"dark\">\n{dark}</pre></div>"
-    ))
+    page(&format!("<div class=\"source\"><pre>\n{html}</pre></div>"))
 }
 
 pub fn image(data: &[u8], media_type: &str) -> String {
