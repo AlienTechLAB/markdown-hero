@@ -4405,6 +4405,36 @@ mod tests {
 
     #[test]
     #[ignore = "needs a display"]
+    fn ends_without_a_blank_page() {
+        let (viewer, folder) = start("ends");
+        let path = folder.join("test.md");
+        let mut counts = Vec::new();
+        // A growing picture moves the end over the edge of the page.
+        for height in (820..900).step_by(8) {
+            let svg = format!(
+                "<svg xmlns='http://www.w3.org/2000/svg' width='90' height='{height}'>\
+                 <rect width='90' height='{height}' fill='teal'/></svg>"
+            );
+            std::fs::write(folder.join("a.svg"), svg).unwrap();
+            std::fs::write(&path, "![a](a.svg)\n\n> Text\n").unwrap();
+            viewer.pages.clear();
+            if counts.is_empty() {
+                viewer.open(&path);
+            } else {
+                viewer.reload_now(&path);
+            }
+            wait_for_pages(&viewer, |count| count > 0);
+            let count = viewer.pages.state().0;
+            assert!(!viewer.pages.is_blank(count - 1), "{height}");
+            counts.push(count);
+        }
+        // Otherwise, the test would have missed the edge.
+        assert!(counts.starts_with(&[1]) && counts.ends_with(&[2]));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs a display"]
     fn shows_diagrams() {
         let (viewer, folder) = start("diagrams");
         let run = |name: &str| viewer.window.lookup_action(name).unwrap().activate(None);
