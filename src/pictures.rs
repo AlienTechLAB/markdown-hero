@@ -1,8 +1,8 @@
 //! Notices when the pictures in a document change.
 
-use crate::links;
+use crate::links::{self, local_path};
+use gtk::gio;
 use gtk::prelude::*;
-use gtk::{gio, glib};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -83,12 +83,4 @@ impl Pictures {
 fn version(path: &Path) -> Version {
     let data = std::fs::metadata(path).ok()?;
     Some((data.modified().ok()?, data.len()))
-}
-
-fn local_path(address: &str, base_uri: &str) -> Option<PathBuf> {
-    let flags = glib::UriFlags::PARSE_RELAXED;
-    let uri = glib::Uri::resolve_relative(Some(base_uri), address, flags).ok()?;
-    let uri = uri.split(['?', '#']).next()?;
-    uri.starts_with("file:")
-        .then(|| gio::File::for_uri(uri).path())?
 }

@@ -21,6 +21,10 @@ mkdir -p "$out/debian"
 install -Dm755 -s "target/release/$package" "$root/usr/bin/$package"
 install -Dm644 "$app_id.desktop" "$root/usr/share/applications/$app_id.desktop"
 install -Dm644 "$app_id.svg" "$root/usr/share/icons/hicolor/scalable/apps/$app_id.svg"
+# The license of the draw.io viewer asks for a copy.
+for file in LICENSE README.md; do
+    install -Dm644 "vendor/drawio/$file" "$root/usr/share/doc/$package/drawio/$file"
+done
 
 # dpkg-shlibdeps finds the packages that own the libraries the binary links to.
 # It insists on a debian/control file in the current directory.

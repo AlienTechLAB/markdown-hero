@@ -15,12 +15,17 @@ use std::rc::Rc;
 use std::time::Duration;
 
 pub const MARKDOWN: [&str; 4] = ["md", "markdown", "mdown", "mkd"];
-pub const IMAGES: [(&str, &str); 4] = [
+pub const IMAGES: [(&str, &str); 6] = [
     ("jpg", "image/jpeg"),
     ("jpeg", "image/jpeg"),
     ("png", "image/png"),
     ("svg", "image/svg+xml"),
+    ("drawio", DIAGRAM),
+    ("dio", DIAGRAM),
 ];
+
+/// The media type of draw.io files.
+const DIAGRAM: &str = "application/vnd.jgraph.mxfile";
 
 /// How long to wait for more changes before reading a folder again.
 const CHANGE_DELAY: Duration = Duration::from_millis(200);
@@ -41,6 +46,11 @@ pub fn image_type(path: &Path) -> Option<&'static str> {
     let extension = extension(path)?;
     let image = IMAGES.iter().find(|(e, _)| *e == extension)?;
     Some(image.1)
+}
+
+/// Whether this is a draw.io file.
+pub fn is_diagram(path: &Path) -> bool {
+    image_type(path) == Some(DIAGRAM)
 }
 
 pub fn is_supported(path: &Path) -> bool {

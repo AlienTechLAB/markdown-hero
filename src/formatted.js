@@ -46,7 +46,8 @@
     try { return decodeURIComponent(part); } catch { return part; }
   });
   const target = node => {
-    let address = readable(node.getAttribute("href") ?? node.getAttribute("src") ?? "");
+    let address = readable(
+      node.getAttribute("href") ?? node.dataset.src ?? node.getAttribute("src") ?? "");
     if (/[\s()<>]/.test(address) || !address) address = `<${address.replace(/[<>]/g, "\\$&")}>`;
     const title = node.getAttribute("title");
     return address + (title ? ` "${title.replace(/["\\]/g, "\\$&")}"` : "");

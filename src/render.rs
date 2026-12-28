@@ -1,7 +1,9 @@
 //! Turns Markdown into a complete HTML page.
 
+use crate::diagram;
 use crate::links::{self, Links};
 use comrak::{Options, markdown_to_html};
+use std::path::Path;
 
 const CSS: &str = include_str!("style.css");
 
@@ -51,6 +53,14 @@ pub fn image(data: &[u8], media_type: &str) -> String {
     ))
 }
 
+/// A page with all pages of a draw.io file.
+pub fn diagram(path: &Path, data: &[u8]) -> String {
+    page(&format!(
+        "<div class=\"image\">{}</div>",
+        diagram::body(path, data)
+    ))
+}
+
 /// A page holding just a centred heading and a line of text.
 pub fn message(heading: &str, text: &str) -> String {
     page(&format!(
@@ -64,7 +74,7 @@ fn page(body: &str) -> String {
     format!(
         "<!DOCTYPE html><html><head><meta charset=\"utf-8\">\
          <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; \
-         img-src file: data: http: https:; style-src 'unsafe-inline'\">\
+         img-src file: data: http: https: drawio:; style-src 'unsafe-inline'\">\
          <style>{CSS}</style></head><body>{body}</body></html>"
     )
 }

@@ -22,6 +22,8 @@ documents directly, without seeing any Markdown, or switch to the raw text.
 - Links between documents, with Back and Forward
 - Zoom from 50% to 500%, and printing
 - Dark and light themes, or the same as your desktop, in the View menu
+- Diagrams from draw.io, on their own and as pictures in documents, without
+  draw.io installed
 - Also opens JPEG, PNG and SVG pictures, and text files with syntax highlighting
 
 **Editing**
@@ -102,6 +104,9 @@ markdown-hero ~/Documents
   document. Edit them in the raw Markdown.
 - Scripts in documents never run.
 - Text files can be up to 5 MB.
+- In draw.io diagrams, pictures from the web, formulas and icon sets that draw.io
+  keeps as separate pictures, such as Azure's, are missing. A document shows the
+  first page of a diagram.
 
 ## Development
 
@@ -120,3 +125,6 @@ one at a time, for example `cargo test follows_links -- --ignored`.
 ## License
 
 [MIT](LICENSE)
+
+The draw.io viewer in [vendor/drawio](vendor/drawio) has its own license, the
+Apache License 2.0, with extra terms for its icons and shapes.

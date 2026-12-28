@@ -1,4 +1,5 @@
 mod change_bar;
+mod diagram;
 mod editor;
 mod files;
 mod find;
@@ -2115,7 +2116,9 @@ impl Viewer {
             return;
         };
         let mut links = Links::default();
-        let html = if let Some(media_type) = files::image_type(path) {
+        let html = if files::is_diagram(path) {
+            render::diagram(path, &self.on_disk.borrow())
+        } else if let Some(media_type) = files::image_type(path) {
             render::image(&self.on_disk.borrow(), media_type)
         } else {
             let text = if self.edit.is_enabled() {
@@ -4398,6 +4401,103 @@ mod tests {
             (View::Formatted, "Last\n")
         );
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs a display"]
+    fn shows_diagrams() {
+        let (viewer, folder) = start("diagrams");
+        let run = |name: &str| viewer.window.lookup_action(name).unwrap().activate(None);
+        let diagram = |width: i32| {
+            let page = |name: &str, style: &str| {
+                format!(
+                    "<diagram name='{name}'><mxGraphModel><root><mxCell id='0'/>\
+                     <mxCell id='1' parent='0'/><mxCell id='2' value='Some &lt;b&gt;text&lt;/b&gt;' \
+                     style='{style}html=1;fillColor=#dae8fc;' vertex='1' parent='1'>\
+                     <mxGeometry width='{width}' height='80' as='geometry'/></mxCell>\
+                     </root></mxGraphModel></diagram>"
+                )
+            };
+            let first = page("One", "shape=mxgraph.flowchart.database;");
+            format!("<mxfile>{first}{}</mxfile>", page("Two &amp; more", ""))
+        };
+        let widths = || {
+            let result = Rc::new(RefCell::new(None));
+            let answer = result.clone();
+            let query = "[...document.images].map(image => image.naturalWidth).join()";
+            viewer.web.read(query, move |text| {
+                answer.replace(text);
+            });
+            settle();
+            result.take().unwrap_or_default()
+        };
+        // The first one takes a little longer.
+        let expect = |expected: &str| {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            let mut now = widths();
+            while now != expected && std::time::Instant::now() < until {
+                now = widths();
+            }
+            assert_eq!(now, expected);
+        };
+
+        let (file, path) = (folder.join("a ż.drawio"), folder.join("test.md"));
+        std::fs::write(&file, diagram(200)).unwrap();
+        std::fs::write(folder.join("bad.drawio"), "<html/>").unwrap();
+        std::fs::write(folder.join("empty.dio"), "").unwrap();
+        let text = "Before ![one](a%20ż.drawio) after\n\n![bad](bad.drawio) ![empty](empty.dio) \
+                    ![none](none.drawio)\n\nEnd\n";
+        std::fs::write(&path, text).unwrap();
+        viewer.open(&path);
+        expect("210,360,360,0");
+        wait_for_pages(&viewer, |count| count == 1);
+        assert!(!viewer.pages.is_blank(0));
+        screenshot(&viewer.window, "diagram-pages");
+
+        // Shapes from draw.io's libraries are more than a rectangle.
+        let svg = Rc::new(RefCell::new(None));
+        let result = svg.clone();
+        diagram::load(&diagram::address(&file, 0), move |svg| {
+            result.replace(svg);
+        });
+        settle();
+        let svg = svg.take().unwrap();
+        assert!(
+            svg.contains("<path") && svg.contains("<b>text</b>"),
+            "{svg}"
+        );
+
+        // Changes are noticed, as for other pictures.
+        std::fs::write(&file, diagram(300)).unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !viewer.change_bar.is_visible() && std::time::Instant::now() < until {
+            settle();
+        }
+        assert!(viewer.change_bar.is_visible());
+        run("reload");
+        expect("310,360,360,0");
+
+        // Editing keeps the address as it was written.
+        viewer.set_mode(Mode::Formatted);
+        while !viewer.is_formatted_ready.get() {
+            settle();
+        }
+        expect("310,360,360,0");
+        let script = "document.querySelector('[data-block]').firstElementChild.firstChild.data";
+        viewer.web.run(&format!("{script} = 'Changed '"));
+        settle();
+        viewer.sync();
+        let changed = viewer.editor.text();
+        assert_eq!(changed, text.replacen("Before", "Changed", 1));
+        run("save");
+        viewer.set_mode(Mode::Preview);
+
+        // A file of its own shows all of its pages.
+        viewer.open(&file);
+        expect("310,310");
+        assert!(viewer.is_image() && !viewer.edit.is_enabled());
+        screenshot(&viewer.window, "diagram");
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

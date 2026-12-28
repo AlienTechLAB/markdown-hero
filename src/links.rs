@@ -3,7 +3,11 @@
 //! WebKit's PDFs have no links. Instead, each link and each element with an ID
 //! is printed in a slightly different colour, which tells where it ended up.
 
+use crate::render;
+use gtk::prelude::*;
+use gtk::{gio, glib};
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 /// How many links or targets can be told apart. Beyond this, the colours would
 /// get to those of ordinary links and text.
@@ -120,8 +124,20 @@ pub fn mark(html: &str) -> (String, Links) {
 /// The addresses of all pictures in HTML.
 pub fn pictures(html: &str) -> Vec<String> {
     let mut addresses = Vec::new();
+    replace_pictures(html, |address| {
+        addresses.push(address.to_owned());
+        None
+    });
+    addresses
+}
+
+/// Gives pictures the address that `replace` returns for their old one, if any.
+/// The old one is kept in `data-src`.
+pub fn replace_pictures(html: &str, mut replace: impl FnMut(&str) -> Option<String>) -> String {
+    let mut result = String::with_capacity(html.len());
     let mut rest = html;
     while let Some(start) = rest.find('<') {
+        result += &rest[..start];
         rest = &rest[start..];
         let is_picture = rest.get(..5).is_some_and(|tag| {
             tag.as_bytes()[..4].eq_ignore_ascii_case(b"<img") && !tag.ends_with('>')
@@ -131,12 +147,34 @@ pub fn pictures(html: &str) -> Vec<String> {
         } else {
             1
         };
-        if is_picture {
-            addresses.extend(attribute(&rest[..length], "src"));
+        let mut tag = &rest[..length];
+        if is_picture
+            && let Some(old) = attribute(tag, "src")
+            && let Some(new) = replace(&old)
+        {
+            // Only the first one of two equal attributes counts.
+            let (new, old) = (escape(&new), escape(&old));
+            result += &format!("<img src=\"{new}\" data-src=\"{old}\"");
+            tag = &tag[4..];
         }
+        result += tag;
         rest = &rest[length..];
     }
-    addresses
+    result + rest
+}
+
+/// The file that an address in a page leads to.
+pub fn local_path(address: &str, base_uri: &str) -> Option<PathBuf> {
+    let flags = glib::UriFlags::PARSE_RELAXED;
+    let uri = glib::Uri::resolve_relative(Some(base_uri), address, flags).ok()?;
+    let uri = uri.split(['?', '#']).next()?;
+    uri.starts_with("file:")
+        .then(|| gio::File::for_uri(uri).path())?
+}
+
+/// Escapes the value of an attribute.
+pub fn escape(text: &str) -> String {
+    render::escape(text).replace('"', "&quot;")
 }
 
 /// The length of the tag or comment at the start of `html`.
@@ -158,7 +196,7 @@ fn tag_length(html: &str) -> usize {
 }
 
 /// The value of an attribute that is in quotes.
-fn attribute(tag: &str, name: &str) -> Option<String> {
+pub fn attribute(tag: &str, name: &str) -> Option<String> {
     let mut rest = tag;
     while let Some(equals) = rest.find('=') {
         let found = rest[..equals]

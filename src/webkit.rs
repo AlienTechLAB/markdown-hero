@@ -3,6 +3,7 @@
 //! These are declared by hand and linked against the runtime library, so
 //! building does not require the libwebkit2gtk-4.1-dev package.
 
+use crate::diagram;
 use crate::find::{Found, MAX_MATCHES, Query, Step};
 use crate::find_files::Hit;
 use gtk::gio;
@@ -38,6 +39,21 @@ unsafe extern "C" {
     fn webkit_web_view_new() -> *mut gtk::ffi::GtkWidget;
     fn webkit_web_view_get_context(view: *mut c_void) -> *mut c_void;
     fn webkit_web_context_set_cache_model(context: *mut c_void, model: c_int);
+    fn webkit_web_context_register_uri_scheme(
+        context: *mut c_void,
+        scheme: *const c_char,
+        callback: unsafe extern "C" fn(*mut c_void, *mut c_void),
+        data: *mut c_void,
+        destroy: glib::ffi::GDestroyNotify,
+    );
+    fn webkit_uri_scheme_request_get_uri(request: *mut c_void) -> *const c_char;
+    fn webkit_uri_scheme_request_finish(
+        request: *mut c_void,
+        stream: *mut gio::ffi::GInputStream,
+        length: i64,
+        content_type: *const c_char,
+    );
+    fn webkit_uri_scheme_request_finish_error(request: *mut c_void, error: *mut glib::ffi::GError);
     fn webkit_web_view_get_settings(view: *mut c_void) -> *mut glib::gobject_ffi::GObject;
     fn webkit_web_view_load_html(view: *mut c_void, html: *const c_char, base: *const c_char);
     fn webkit_navigation_policy_decision_get_navigation_action(
@@ -122,6 +138,7 @@ impl WebView {
         unsafe {
             let context = webkit_web_view_get_context(widget.as_ptr().cast());
             webkit_web_context_set_cache_model(context, CACHE_NOTHING);
+            serve_diagrams(context);
         }
         // This removes all scripts from documents. Only the viewer's own ones
         // can run.
@@ -171,7 +188,7 @@ impl WebView {
         self.load.set(load);
         // Lets scripts recognise the page, as events of an earlier one can
         // still arrive. Their own variables do not last between calls.
-        let html = format!("{html}<!--{load} loading-->");
+        let html = diagram::link(html, base_uri) + &format!("<!--{load} loading-->");
         // SAFETY: both strings are NUL-terminated copies that outlive the call.
         unsafe {
             webkit_web_view_load_html(self.ptr(), html.to_glib_none().0, base_uri.to_glib_none().0)
@@ -273,6 +290,14 @@ impl WebView {
     /// Runs a script that returns a text, if it can.
     pub fn read(&self, script: &str, done: impl FnOnce(Option<String>) + 'static) {
         evaluate_text(&self.widget, script, done);
+    }
+
+    /// The same, but the script shares its variables with earlier ones, and with
+    /// the page.
+    pub fn read_shared(&self, script: &str, done: impl FnOnce(Option<String>) + 'static) {
+        evaluate_any(&self.widget, None, script, |value| {
+            done(value.and_then(text))
+        });
     }
 
     /// Runs a script for what it does.
@@ -481,7 +506,7 @@ impl WebView {
 /// Runs a script of the viewer's own, and calls `done` with the number it
 /// returns, if any.
 fn evaluate(widget: &gtk::Widget, script: &str, done: impl FnOnce(Option<f64>) + 'static) {
-    evaluate_any(widget, script, |value| {
+    evaluate_any(widget, Some(WORLD), script, |value| {
         // SAFETY: the value is a live JSCValue.
         let number = value.map(|value| unsafe { jsc_value_to_double(value.as_ptr().cast()) });
         done(number.filter(|number| number.is_finite()));
@@ -490,22 +515,77 @@ fn evaluate(widget: &gtk::Widget, script: &str, done: impl FnOnce(Option<f64>) +
 
 /// The same for a text.
 fn evaluate_text(widget: &gtk::Widget, script: &str, done: impl FnOnce(Option<String>) + 'static) {
-    evaluate_any(widget, script, |value| {
-        done(value.and_then(|value| {
-            let value: *mut c_void = value.as_ptr().cast();
-            // SAFETY: the value is a live JSCValue, and the text is a copy.
-            unsafe {
-                if jsc_value_is_string(value) == glib::ffi::GFALSE {
-                    return None;
-                }
-                from_glib_full(jsc_value_to_string(value))
-            }
-        }));
+    evaluate_any(widget, Some(WORLD), script, |value| {
+        done(value.and_then(text))
     });
 }
 
+/// The text in a JSCValue, if it is one.
+fn text(value: glib::Object) -> Option<String> {
+    let value: *mut c_void = value.as_ptr().cast();
+    // SAFETY: the value is a live JSCValue, and the text is a copy.
+    unsafe {
+        if jsc_value_is_string(value) == glib::ffi::GFALSE {
+            return None;
+        }
+        from_glib_full(jsc_value_to_string(value))
+    }
+}
+
+/// Lets all web views show diagrams, see diagram.rs.
+///
+/// # Safety
+///
+/// `context` must be the live default context.
+unsafe fn serve_diagrams(context: *mut c_void) {
+    unsafe extern "C" fn answer(request: *mut c_void, _: *mut c_void) {
+        // SAFETY: the request is live, and the reference keeps it that way until
+        // it has been answered, which happens once.
+        unsafe {
+            let address: String = from_glib_none(webkit_uri_scheme_request_get_uri(request));
+            let request: glib::Object =
+                from_glib_none(request.cast::<glib::gobject_ffi::GObject>());
+            diagram::load(&address, move |svg| {
+                let request = request.as_ptr().cast();
+                let Some(svg) = svg else {
+                    let error = glib::Error::new(gio::IOErrorEnum::NotFound, "No such file");
+                    webkit_uri_scheme_request_finish_error(request, error.to_glib_none().0);
+                    return;
+                };
+                let data = glib::Bytes::from_owned(svg.into_bytes());
+                let stream: gio::InputStream = gio::MemoryInputStream::from_bytes(&data).upcast();
+                webkit_uri_scheme_request_finish(
+                    request,
+                    stream.to_glib_none().0,
+                    data.len() as i64,
+                    c"image/svg+xml".as_ptr(),
+                );
+            });
+        }
+    }
+
+    thread_local!(static IS_DONE: Cell<bool> = const { Cell::new(false) });
+    if !IS_DONE.replace(true) {
+        let scheme = diagram::SCHEME.to_glib_none();
+        // SAFETY: the name is copied, and there is no data to free.
+        unsafe {
+            webkit_web_context_register_uri_scheme(
+                context,
+                scheme.0,
+                answer,
+                std::ptr::null_mut(),
+                None,
+            );
+        }
+    }
+}
+
+/// Keeps scripts clear of anything the document defines.
+const WORLD: &CStr = c"markdown-hero";
+
 fn evaluate_any(
     widget: &gtk::Widget,
+    world: Option<&CStr>,
     script: &str,
     done: impl FnOnce(Option<glib::Object>) + 'static,
 ) {
@@ -536,8 +616,7 @@ fn evaluate_any(
             widget.as_ptr().cast(),
             script.to_glib_none().0,
             -1,
-            // Keeps clear of anything the document defines.
-            c"markdown-hero".as_ptr(),
+            world.map_or(std::ptr::null(), CStr::as_ptr),
             std::ptr::null(),
             std::ptr::null_mut(),
             Some(finish),
