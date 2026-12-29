@@ -440,6 +440,8 @@ impl Viewer {
 
         let window = gtk::ApplicationWindow::new(app);
         window.set_default_size(1080, 1000);
+        // The default size is what the window returns to when it is unmaximized.
+        window.maximize();
         window.set_icon(icon(128).as_ref());
         window.set_titlebar(Some(&header));
         let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
