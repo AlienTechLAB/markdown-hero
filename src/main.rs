@@ -4440,6 +4440,50 @@ mod tests {
 
     #[test]
     #[ignore = "needs a display"]
+    fn opens_empty_files() {
+        let (viewer, folder) = start("empty");
+        let errors = || -> Vec<String> {
+            gtk::Window::list_toplevels()
+                .into_iter()
+                .filter_map(|window| window.downcast::<gtk::MessageDialog>().ok())
+                .filter_map(|dialog| dialog.text())
+                .map(Into::into)
+                .collect()
+        };
+        // Some files are not empty, but have nothing to show either.
+        for (name, text) in [
+            ("empty.md", ""),
+            ("lines.md", "\n\n"),
+            ("comment.md", "<!-- Later -->\n"),
+            ("matter.md", "---\ntitle: Later\n---\n"),
+            ("empty.txt", ""),
+        ] {
+            let path = folder.join(name);
+            std::fs::write(&path, text).unwrap();
+            viewer.open(&path);
+            wait_for_pages(&viewer, |count| count > 0);
+            assert_eq!(errors(), [""; 0], "{name}");
+            assert_eq!(viewer.pages.state().0, 1, "{name}");
+            assert!(viewer.is_paged() && viewer.pages.is_blank(0), "{name}");
+        }
+
+        // They can be filled, too.
+        let path = folder.join("empty.md");
+        viewer.open(&path);
+        wait_for_pages(&viewer, |count| count > 0);
+        viewer.set_mode(Mode::Formatted);
+        settle();
+        assert!(viewer.mode.get() == Mode::Formatted);
+        viewer.web.run("document.execCommand('insertText', false, 'Hello')");
+        settle();
+        assert!(viewer.save());
+        assert_eq!(std::fs::read_to_string(&path).unwrap().trim_end(), "Hello");
+        assert_eq!(errors(), [""; 0]);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs a display"]
     fn shows_diagrams() {
         let (viewer, folder) = start("diagrams");
         let run = |name: &str| viewer.window.lookup_action(name).unwrap().activate(None);

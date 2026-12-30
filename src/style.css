@@ -71,6 +71,8 @@ html:has(> .sheet) { color-scheme: light; background: #cbc7c3; }
   body { max-width: none; padding: 0; font-size: 11pt; }
   /* The space below the end must not get a page of its own. */
   body { margin-trim: block-end; }
+  /* Without any height, there would be no page, and WebKit fails to print. */
+  body { min-height: 1px; }
   /* There is no scrolling on paper, so long code lines have to wrap. */
   pre { white-space: pre-wrap; border: 1px solid var(--line); }
   h1, h2, h3, h4, h5, h6 { break-after: avoid; }

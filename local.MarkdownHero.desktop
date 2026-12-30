@@ -6,4 +6,4 @@ Exec=markdown-hero %F
 Icon=local.MarkdownHero
 Terminal=false
 Categories=Office;Viewer;
-MimeType=text/markdown;text/plain;application/x-shellscript;
+MimeType=text/markdown;text/plain;application/x-shellscript;application/x-zerosize;
